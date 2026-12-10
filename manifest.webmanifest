@@ -2,7 +2,7 @@
   "id": "./kto-zhe-tut-platypus-vanilka",
   "name": "Кто же тут? — Platypus",
   "short_name": "Кто же тут?",
-  "description": "Кооперативная игра на ассоциации и дедукцию «Кто же тут?» (Platypus).",
+  "description": "Игра на ассоциации и дедукцию «Кто же тут?» (Platypus).",
   "lang": "ru",
   "start_url": "./",
   "scope": "./",
@@ -14,12 +14,14 @@
     {
       "src": "./pwa-192x192.png",
       "sizes": "192x192",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "./pwa-512x512.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "./pwa-maskable-512x512.png",

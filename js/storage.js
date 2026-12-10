@@ -4,6 +4,24 @@
   const STORAGE_PREFIX = 'kto_zhe_tut_platypus_vanilka_v1_';
   const CACHE_PREFIX = 'kto-zhe-tut-platypus-vanilka';
 
+  const EXPECTED_ASSETS = [
+    './index.html',
+    './styles.css',
+    './manifest.webmanifest',
+    './icon.svg',
+    './apple-touch-icon.png',
+    './pwa-192x192.png',
+    './pwa-512x512.png',
+    './pwa-maskable-512x512.png',
+    './js/data.js',
+    './js/i18n.js',
+    './js/storage.js',
+    './js/sound.js',
+    './js/icons.js',
+    './js/engine.js',
+    './js/app.js',
+  ];
+
   const KEYS = {
     customNouns: STORAGE_PREFIX + 'custom_nouns',
     digitalGame: STORAGE_PREFIX + 'digital_game',
@@ -12,12 +30,21 @@
     activeRoute: STORAGE_PREFIX + 'active_route',
     settings: STORAGE_PREFIX + 'settings',
     savedPlayers: STORAGE_PREFIX + 'saved_players',
+    setupPrefs: STORAGE_PREFIX + 'setup_prefs',
   };
 
   const DEFAULT_SETTINGS = {
     soundEnabled: true,
     hapticsEnabled: true,
     keepAwake: true,
+    theme: 'auto',
+    language: 'ru',
+  };
+
+  const DEFAULT_SETUP_PREFS = {
+    variant: 'koala',
+    sydneyWithDingo: false,
+    handSize: 8,
   };
 
   function safeGet(key) {
@@ -45,6 +72,11 @@
       const raw = safeGet(KEYS.settings);
       if (!raw) return Object.assign({}, DEFAULT_SETTINGS);
       const parsed = JSON.parse(raw);
+      const theme =
+        parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'auto'
+          ? parsed.theme
+          : DEFAULT_SETTINGS.theme;
+      const language = parsed.language === 'en' ? 'en' : 'ru';
       return {
         soundEnabled:
           typeof parsed.soundEnabled === 'boolean'
@@ -58,6 +90,8 @@
           typeof parsed.keepAwake === 'boolean'
             ? parsed.keepAwake
             : DEFAULT_SETTINGS.keepAwake,
+        theme,
+        language,
       };
     } catch (_) {
       return Object.assign({}, DEFAULT_SETTINGS);
@@ -66,6 +100,33 @@
 
   function saveSettings(settings) {
     safeSet(KEYS.settings, JSON.stringify(settings));
+  }
+
+  function loadSetupPrefs() {
+    try {
+      const raw = safeGet(KEYS.setupPrefs);
+      if (!raw) return Object.assign({}, DEFAULT_SETUP_PREFS);
+      const parsed = JSON.parse(raw);
+      const validVariants = ['koala', 'chameleon', 'dingo', 'sydney'];
+      const validHands = [4, 6, 8];
+      return {
+        variant:
+          validVariants.indexOf(parsed.variant) !== -1
+            ? parsed.variant
+            : DEFAULT_SETUP_PREFS.variant,
+        sydneyWithDingo: Boolean(parsed.sydneyWithDingo),
+        handSize:
+          validHands.indexOf(parsed.handSize) !== -1
+            ? parsed.handSize
+            : DEFAULT_SETUP_PREFS.handSize,
+      };
+    } catch (_) {
+      return Object.assign({}, DEFAULT_SETUP_PREFS);
+    }
+  }
+
+  function saveSetupPrefs(prefs) {
+    safeSet(KEYS.setupPrefs, JSON.stringify(prefs));
   }
 
   function loadCustomNouns() {
@@ -170,7 +231,58 @@
     safeSet(KEYS.savedPlayers, JSON.stringify(data));
   }
 
+  async function checkOfflineCacheStatus() {
+    const total = EXPECTED_ASSETS.length;
+    if (
+      !('caches' in window) ||
+      !('serviceWorker' in navigator) ||
+      (window.location.protocol !== 'https:' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1')
+    ) {
+      return { supported: false, ready: false, cached: 0, total };
+    }
+
+    try {
+      const names = await caches.keys();
+      const ownCaches = names.filter((n) => n.indexOf(CACHE_PREFIX) === 0).sort();
+      if (ownCaches.length === 0) {
+        return { supported: true, ready: false, cached: 0, total };
+      }
+
+      const latestName = ownCaches[ownCaches.length - 1];
+      const cache = await caches.open(latestName);
+      const baseHref = new URL('./', window.location.href).href;
+
+      let cached = 0;
+      for (let i = 0; i < EXPECTED_ASSETS.length; i++) {
+        const assetUrl = new URL(EXPECTED_ASSETS[i], baseHref).href;
+        const hit = await cache.match(assetUrl, { ignoreSearch: true });
+        if (hit) cached++;
+      }
+
+      return {
+        supported: true,
+        ready: cached >= total,
+        cached,
+        total,
+      };
+    } catch (_) {
+      return { supported: false, ready: false, cached: 0, total };
+    }
+  }
+
   async function reinstallAppPreservingState() {
+    // Verify live network reachability before clearing caches so offline copies cannot break
+    try {
+      const pingUrl = new URL('./index.html', window.location.href);
+      pingUrl.searchParams.set('ping', String(Date.now()));
+      const resp = await fetch(pingUrl.href, { cache: 'no-store' });
+      if (!resp.ok) return false;
+    } catch (_) {
+      return false;
+    }
+
     try {
       const appScopeUrl = new URL('./', window.location.href).href;
 
@@ -202,11 +314,14 @@
     } catch (_) {
       window.location.reload();
     }
+    return true;
   }
 
   App.storage = {
     loadSettings,
     saveSettings,
+    loadSetupPrefs,
+    saveSetupPrefs,
     loadCustomNouns,
     saveCustomNouns,
     loadDigitalGame,
@@ -219,6 +334,7 @@
     saveActiveRoute,
     loadSavedPlayers,
     saveSavedPlayers,
+    checkOfflineCacheStatus,
     reinstallAppPreservingState,
   };
 })();

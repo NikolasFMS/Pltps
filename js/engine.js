@@ -1,6 +1,6 @@
 (function () {
   const App = (window.PlatypusApp = window.PlatypusApp || {});
-  const { DEFAULT_ADJECTIVES, DEFAULT_NOUNS } = App.data;
+  const i18n = App.i18n;
 
   function shuffleArray(items) {
     const arr = items.slice();
@@ -17,10 +17,11 @@
     return Math.floor(Math.random() * 8) + 1;
   }
 
-  function getAllNouns(customNouns) {
+  function getAllNouns(customNouns, lang) {
+    const baseNouns = i18n.getNouns(lang);
     const seen = new Set();
     const combined = [];
-    const list = (customNouns || []).concat(DEFAULT_NOUNS);
+    const list = (customNouns || []).concat(baseNouns);
     for (let i = 0; i < list.length; i++) {
       const clean = String(list[i] || '').trim();
       if (clean && !seen.has(clean.toLowerCase())) {
@@ -64,7 +65,7 @@
     return currentFirstGuide % playerCount;
   }
 
-  function drawAdjectives(count, deck, discard) {
+  function drawAdjectives(count, deck, discard, lang) {
     let workingDeck = deck.slice();
     let workingDiscard = discard.slice();
     const drawn = [];
@@ -72,7 +73,7 @@
     for (let i = 0; i < count; i++) {
       if (workingDeck.length === 0) {
         if (workingDiscard.length === 0) {
-          workingDeck = shuffleArray(DEFAULT_ADJECTIVES);
+          workingDeck = shuffleArray(i18n.getAdjectives(lang));
         } else {
           workingDeck = shuffleArray(workingDiscard);
           workingDiscard = [];
@@ -85,8 +86,9 @@
   }
 
   function createDigitalGame(params) {
-    const { variant, sydneyWithDingo, handSize, playerNames, customNouns } = params;
-    const shuffledNouns = shuffleArray(getAllNouns(customNouns));
+    const { variant, sydneyWithDingo, handSize, playerNames, customNouns, lang } = params;
+    const activeLang = lang === 'en' ? 'en' : 'ru';
+    const shuffledNouns = shuffleArray(getAllNouns(customNouns, activeLang));
     const boardWords = shuffledNouns.slice(0, 8);
     const reserveCount = variant === 'dingo' || (variant === 'sydney' && sydneyWithDingo) ? 20 : 3;
     const nounReserve = shuffledNouns.slice(8, 8 + reserveCount);
@@ -98,15 +100,16 @@
       eliminated: false,
     }));
 
-    let adjDeck = shuffleArray(DEFAULT_ADJECTIVES);
+    let adjDeck = shuffleArray(i18n.getAdjectives(activeLang));
     let adjDiscard = [];
 
     const players = playerNames.map((name, idx) => {
-      const cleanName = (name || '').trim() || 'Игрок ' + (idx + 1);
+      const cleanName =
+        (name || '').trim() || i18n.t(activeLang, 'playerPlaceholder', { num: idx + 1 });
       if (variant === 'sydney') {
         return { id: 'p-' + idx, name: cleanName, hand: [] };
       }
-      const res = drawAdjectives(handSize, adjDeck, adjDiscard);
+      const res = drawAdjectives(handSize, adjDeck, adjDiscard, activeLang);
       adjDeck = res.deck;
       adjDiscard = res.discard;
       return { id: 'p-' + idx, name: cleanName, hand: res.drawn };
@@ -160,7 +163,7 @@
     };
   }
 
-  function assignSydneyGuides(state, chosenGuideIndices) {
+  function assignSydneyGuides(state, chosenGuideIndices, lang) {
     let adjDeck = state.adjectiveDeck.slice();
     let adjDiscard = state.adjectiveDiscard.slice();
 
@@ -172,7 +175,7 @@
 
     const updatedPlayers = state.players.map((p, idx) => {
       if (chosenGuideIndices.indexOf(idx) !== -1) {
-        const res = drawAdjectives(state.sydneyCurrentHandSize, adjDeck, adjDiscard);
+        const res = drawAdjectives(state.sydneyCurrentHandSize, adjDeck, adjDiscard, lang);
         adjDeck = res.deck;
         adjDiscard = res.discard;
         return Object.assign({}, p, { hand: res.drawn });
@@ -212,7 +215,7 @@
     return Object.assign({}, state, { board, nounBox, nounReserve });
   }
 
-  function playGuideClue(state, cardIndex) {
+  function playGuideClue(state, cardIndex, lang) {
     const guidePlayerIndex = state.guideIndices[state.currentGuidePointer];
     const guide = state.players[guidePlayerIndex];
     if (!guide || cardIndex < 0 || cardIndex >= guide.hand.length) return state;
@@ -225,7 +228,7 @@
     const minHandFloor =
       state.variant === 'sydney' ? Math.min(4, state.sydneyCurrentHandSize) : 4;
     if (newHand.length < minHandFloor) {
-      const res = drawAdjectives(minHandFloor - newHand.length, adjDeck, adjDiscard);
+      const res = drawAdjectives(minHandFloor - newHand.length, adjDeck, adjDiscard, lang);
       adjDeck = res.deck;
       adjDiscard = res.discard;
       newHand = newHand.concat(res.drawn);
@@ -382,7 +385,8 @@
     });
   }
 
-  function advanceToNextRound(state) {
+  function advanceToNextRound(state, lang) {
+    const activeLang = lang === 'en' ? 'en' : 'ru';
     const isDingoStyle =
       state.variant === 'dingo' || (state.variant === 'sydney' && state.sydneyWithDingo);
 
@@ -400,8 +404,9 @@
     if (!nextNoun && nounBox.length > 0) nextNoun = nounBox.shift();
     if (!nextNoun) {
       const onBoard = new Set(state.board.map((b) => b.word));
-      const refreshed = shuffleArray(DEFAULT_NOUNS.filter((w) => !onBoard.has(w)));
-      nextNoun = refreshed.shift() || 'Утконос';
+      const baseNouns = i18n.getNouns(activeLang);
+      const refreshed = shuffleArray(baseNouns.filter((w) => !onBoard.has(w)));
+      nextNoun = refreshed.shift() || baseNouns[0];
       nounBox = refreshed;
     }
 
@@ -466,14 +471,15 @@
   }
 
   function createPaperModeState(params) {
-    const { variant, handSize, playerNames, customNouns } = params;
-    const shuffledNouns = shuffleArray(getAllNouns(customNouns));
+    const { variant, handSize, playerNames, customNouns, lang } = params;
+    const activeLang = lang === 'en' ? 'en' : 'ru';
+    const shuffledNouns = shuffleArray(getAllNouns(customNouns, activeLang));
     const board = shuffledNouns.slice(0, 8);
     const reserveCount = variant === 'dingo' ? 20 : 3;
     const reserve = shuffledNouns.slice(8, 8 + reserveCount);
     const nounBox = shuffledNouns.slice(8 + reserveCount);
 
-    let adjDeck = shuffleArray(DEFAULT_ADJECTIVES);
+    let adjDeck = shuffleArray(i18n.getAdjectives(activeLang));
     const hands = playerNames.map((name) => {
       const words = adjDeck.slice(0, handSize);
       adjDeck = adjDeck.slice(handSize);
@@ -495,9 +501,79 @@
       secretSlot: drawRandomSlotNumber(),
       hands,
       activeHandIndex: 0,
+      changedSlotHint: null,
       screen: 'paper-board',
       history: [],
     };
+  }
+
+  function translateDigitalGame(g, toLang) {
+    if (!g) return null;
+    const trNoun = (w) => i18n.translateNoun(w, toLang);
+    const trAdj = (w) => i18n.translateAdj(w, toLang);
+    const trName = (n) => i18n.translatePlayerName(n, toLang);
+    const trClue = (c) =>
+      c
+        ? Object.assign({}, c, {
+            word: trAdj(c.word),
+            guideName: trName(c.guideName),
+          })
+        : c;
+
+    return Object.assign({}, g, {
+      players: g.players.map((p) =>
+        Object.assign({}, p, {
+          name: trName(p.name),
+          hand: p.hand.map(trAdj),
+        })
+      ),
+      board: g.board.map((s) => Object.assign({}, s, { word: trNoun(s.word) })),
+      nounReserve: g.nounReserve.map(trNoun),
+      nounBox: g.nounBox.map(trNoun),
+      adjectiveDeck: g.adjectiveDeck.map(trAdj),
+      adjectiveDiscard: g.adjectiveDiscard.map(trAdj),
+      currentClues: g.currentClues.map(trClue),
+      lastClue: trClue(g.lastClue),
+      history: g.history.map((item) =>
+        Object.assign({}, item, {
+          secretWord: trNoun(item.secretWord),
+          eliminatedWrongWord: item.eliminatedWrongWord
+            ? trNoun(item.eliminatedWrongWord)
+            : item.eliminatedWrongWord,
+          clues: item.clues.map(trClue),
+          seekerNames: item.seekerNames.map(trName),
+          guideNames: item.guideNames.map(trName),
+          chameleonName: item.chameleonName ? trName(item.chameleonName) : item.chameleonName,
+          accusedName: item.accusedName ? trName(item.accusedName) : item.accusedName,
+        })
+      ),
+    });
+  }
+
+  function translatePaperModeState(p, toLang) {
+    if (!p) return null;
+    const trNoun = (w) => i18n.translateNoun(w, toLang);
+    const trAdj = (w) => i18n.translateAdj(w, toLang);
+    const trName = (n) => i18n.translatePlayerName(n, toLang);
+
+    return Object.assign({}, p, {
+      playerNames: p.playerNames.map(trName),
+      board: p.board.map(trNoun),
+      reserve: p.reserve.map(trNoun),
+      nounBox: p.nounBox.map(trNoun),
+      adjectiveDeck: p.adjectiveDeck.map(trAdj),
+      hands: p.hands.map((h) =>
+        Object.assign({}, h, {
+          playerName: trName(h.playerName),
+          words: h.words.map(trAdj),
+        })
+      ),
+      history: p.history.map((h) =>
+        Object.assign({}, h, {
+          secretWord: trNoun(h.secretWord),
+        })
+      ),
+    });
   }
 
   App.engine = {
@@ -515,5 +591,7 @@
     resolveChameleonVote,
     advanceToNextRound,
     createPaperModeState,
+    translateDigitalGame,
+    translatePaperModeState,
   };
 })();

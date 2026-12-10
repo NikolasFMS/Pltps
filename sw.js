@@ -1,4 +1,5 @@
-const CACHE_NAME = 'kto-zhe-tut-platypus-vanilka-v1';
+const CACHE_PREFIX = 'kto-zhe-tut-platypus-vanilka-';
+const CACHE_NAME = CACHE_PREFIX + 'v3';
 const ASSETS = [
   './',
   './index.html',
@@ -10,6 +11,7 @@ const ASSETS = [
   './pwa-512x512.png',
   './pwa-maskable-512x512.png',
   './js/data.js',
+  './js/i18n.js',
   './js/storage.js',
   './js/sound.js',
   './js/icons.js',
@@ -19,7 +21,10 @@ const ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(ASSETS))
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -30,7 +35,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith('kto-zhe-tut-platypus-vanilka-') && k !== CACHE_NAME)
+            .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
             .map((k) => caches.delete(k))
         )
       )
@@ -40,21 +45,48 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+
   const reqUrl = new URL(event.request.url);
   if (reqUrl.origin !== self.location.origin) return;
 
+  // Strictly limit handling to this app's own scope (protects other GitHub Pages apps)
+  const scopeUrl = self.registration.scope;
+  if (!reqUrl.href.startsWith(scopeUrl)) return;
+
+  // Allow connectivity checks to bypass cache
+  if (reqUrl.searchParams.has('ping')) return;
+
+  // Normalize cache key (strip ?reinstall=... query strings)
+  const cleanUrl = new URL(reqUrl.href);
+  cleanUrl.search = '';
+  const cacheKey = new Request(cleanUrl.href);
+
   event.respondWith(
-    caches.match(event.request, { ignoreSearch: true }).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request)
-        .then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(cacheKey).then((cached) => {
+        const networkPromise = fetch(event.request)
+          .then((res) => {
+            if (res && res.status === 200 && res.type === 'basic') {
+              cache.put(cacheKey, res.clone());
+            }
+            return res;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          // Serve instantly from this app's isolated cache and update in background
+          event.waitUntil(networkPromise);
+          return cached;
+        }
+
+        return networkPromise.then((networkRes) => {
+          if (networkRes) return networkRes;
+          if (event.request.mode === 'navigate') {
+            return cache.match(new Request(new URL('./index.html', scopeUrl).href));
           }
-          return res;
-        })
-        .catch(() => caches.match('./index.html'));
-    })
+          return Response.error();
+        });
+      })
+    )
   );
 });

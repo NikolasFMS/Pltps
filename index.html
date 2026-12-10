@@ -9,7 +9,7 @@
     <title>Кто же тут? — Platypus</title>
     <meta
       name="description"
-      content="Кооперативная игра на ассоциации и дедукцию «Кто же тут?» (Platypus)."
+      content="Игра на ассоциации и дедукцию «Кто же тут?» (Platypus)."
     />
     <meta name="theme-color" content="#FFFFFF" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -20,6 +20,24 @@
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="stylesheet" href="./styles.css" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('kto_zhe_tut_platypus_vanilka_v1_settings');
+          var s = raw ? JSON.parse(raw) : null;
+          var pref = s && s.theme ? s.theme : 'auto';
+          var dark =
+            pref === 'dark' ||
+            (pref === 'auto' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', dark ? '#0B1120' : '#FFFFFF');
+          if (s && s.language === 'en') document.documentElement.lang = 'en';
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app" class="app-shell">
@@ -29,6 +47,7 @@
     </div>
 
     <script src="./js/data.js" defer></script>
+    <script src="./js/i18n.js" defer></script>
     <script src="./js/storage.js" defer></script>
     <script src="./js/sound.js" defer></script>
     <script src="./js/icons.js" defer></script>

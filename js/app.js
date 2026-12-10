@@ -1,6 +1,6 @@
 (function () {
   const App = (window.PlatypusApp = window.PlatypusApp || {});
-  const data = App.data;
+  const i18n = App.i18n;
   const storage = App.storage;
   const sound = App.sound;
   const wakeLock = App.wakeLock;
@@ -11,32 +11,50 @@
   const esc = ui.esc;
   const icon = ui.icon;
 
-  // Build remembered player roster & count
-  function initRoster() {
+  const initialSettings = storage.loadSettings();
+  const initialSetupPrefs = storage.loadSetupPrefs();
+
+  function getLang() {
+    return i18n.getLang(state.settings);
+  }
+
+  function t(key, vars) {
+    return i18n.t(getLang(), key, vars);
+  }
+
+  function getVariantBounds(variant) {
+    if (variant === 'sydney') return { min: 6, max: 14 };
+    if (variant === 'chameleon') return { min: 4, max: 10 };
+    return { min: 3, max: 8 };
+  }
+
+  function initRoster(lang) {
     const saved = storage.loadSavedPlayers();
+    const defaults = i18n.getDefaultPlayerNames(lang);
     const out = [];
     for (let i = 0; i < 14; i++) {
       const remembered = saved && saved.roster ? saved.roster[i] : '';
       if (typeof remembered === 'string' && remembered.length > 0) {
         out.push(remembered);
       } else {
-        out.push(data.DEFAULT_PLAYER_NAMES[i] || 'Игрок ' + (i + 1));
+        out.push(defaults[i] || i18n.t(lang, 'playerPlaceholder', { num: i + 1 }));
       }
     }
     return out;
   }
 
-  function initPlayerCount() {
+  function initPlayerCount(variant) {
     const saved = storage.loadSavedPlayers();
+    const bounds = getVariantBounds(variant);
     if (saved && saved.count) {
-      return Math.max(3, Math.min(8, saved.count));
+      return Math.max(bounds.min, Math.min(bounds.max, saved.count));
     }
-    return 4;
+    return variant === 'sydney' ? 9 : 4;
   }
 
   // Global application state
   const state = {
-    settings: storage.loadSettings(),
+    settings: initialSettings,
     customNouns: storage.loadCustomNouns(),
     digitalGame: storage.loadDigitalGame(),
     paperState: storage.loadPaperMode(),
@@ -44,20 +62,27 @@
     route: 'home',
     setupTarget: 'digital',
 
-    // Modals
+    // Connectivity & Offline cache status
+    isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+    offlineCache: null,
+
+    // Modals & Home confirmations
     settingsOpen: false,
     rulesOpen: false,
     showIOSHint: false,
     confirmReinstall: false,
     reinstalling: false,
+    reinstallError: '',
+    confirmDiscardDigital: false,
+    confirmDiscardPaper: false,
 
-    // Setup transient state (with remembered players)
+    // Setup transient state (restored from remembered prefs & players)
     setupStep: 1,
-    setupVariant: 'koala',
-    setupSydneyWithDingo: false,
-    setupHandSize: 8,
-    setupPlayerCount: initPlayerCount(),
-    setupRoster: initRoster(),
+    setupVariant: initialSetupPrefs.variant,
+    setupSydneyWithDingo: initialSetupPrefs.sydneyWithDingo,
+    setupHandSize: initialSetupPrefs.handSize,
+    setupPlayerCount: initPlayerCount(initialSetupPrefs.variant),
+    setupRoster: initRoster(initialSettings.language),
 
     // Digital flow transient state
     selectedCardIdx: null,
@@ -68,16 +93,46 @@
     // Paper flow transient state
     paperRevealHand: false,
     paperDrawnExtraWord: null,
-    paperChangedSlotHint: null,
 
     // Modules transient state
     activeModule: 'numbers',
     modSecretNum: engine.drawRandomSlotNumber(),
     modBoardWords: [],
     modNounPool: [],
-    modAdjDeck: engine.shuffleArray(data.DEFAULT_ADJECTIVES),
+    modAdjDeck: engine.shuffleArray(i18n.getAdjectives(initialSettings.language)),
     modDrawnAdjs: [],
+    customFeedback: '',
+    confirmClearCustom: false,
   };
+
+  // Theme application (auto / light / dark)
+  const darkMediaQuery =
+    window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function applyTheme(themePref) {
+    const pref = themePref || 'auto';
+    const isDark =
+      pref === 'dark' || (pref === 'auto' && darkMediaQuery && darkMediaQuery.matches);
+    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', isDark ? '#0B1120' : '#FFFFFF');
+  }
+
+  function applyLanguageMeta(lang) {
+    document.documentElement.lang = lang === 'en' ? 'en' : 'ru';
+    document.title = i18n.t(lang, 'docTitle');
+  }
+
+  applyTheme(state.settings.theme);
+  applyLanguageMeta(getLang());
+
+  if (darkMediaQuery && darkMediaQuery.addEventListener) {
+    darkMediaQuery.addEventListener('change', function () {
+      if (state.settings.theme === 'auto') {
+        applyTheme('auto');
+      }
+    });
+  }
 
   // Init initial route from storage
   (function initRoute() {
@@ -91,7 +146,7 @@
       state.sydneySelection = state.digitalGame.guideIndices.slice(0, 3);
     }
 
-    const shuffled = engine.shuffleArray(engine.getAllNouns(state.customNouns));
+    const shuffled = engine.shuffleArray(engine.getAllNouns(state.customNouns, getLang()));
     state.modBoardWords = shuffled.slice(0, 8);
     state.modNounPool = shuffled.slice(8);
   })();
@@ -109,9 +164,43 @@
   sound.init(state.settings);
   wakeLock.setEnabled(state.settings.keepAwake);
 
+  function refreshOfflineCacheStatus() {
+    storage.checkOfflineCacheStatus().then(function (status) {
+      state.offlineCache = status;
+      if (state.settingsOpen) renderModals();
+    });
+  }
+
+  window.addEventListener('online', function () {
+    state.isOnline = true;
+    refreshOfflineCacheStatus();
+    if (state.settingsOpen) renderModals();
+  });
+
+  window.addEventListener('offline', function () {
+    state.isOnline = false;
+    if (state.settingsOpen) renderModals();
+  });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      setTimeout(refreshOfflineCacheStatus, 400);
+    });
+  }
+
   pwa.onChange = function () {
+    if (state.route === 'home') renderHome();
     if (state.settingsOpen) renderModals();
   };
+
+  // Close open modals on Escape
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && (state.settingsOpen || state.rulesOpen)) {
+      state.settingsOpen = false;
+      state.rulesOpen = false;
+      renderModals();
+    }
+  });
 
   // Protect active games against accidental tab close / refresh
   window.addEventListener('beforeunload', function (e) {
@@ -151,17 +240,76 @@
     });
   }
 
+  function persistSetupPrefs() {
+    storage.saveSetupPrefs({
+      variant: state.setupVariant,
+      sydneyWithDingo: state.setupSydneyWithDingo,
+      handSize: state.setupHandSize,
+    });
+  }
+
   function recordDingo(score) {
     state.dingoRecord = storage.updateDingoRecord(score);
+  }
+
+  function switchLanguage(nextLang) {
+    const target = nextLang === 'en' ? 'en' : 'ru';
+    if (target === getLang()) return;
+
+    sound.tap();
+    state.settings = Object.assign({}, state.settings, { language: target });
+    storage.saveSettings(state.settings);
+    applyLanguageMeta(target);
+
+    // Live-translate untouched default player names in setup roster
+    state.setupRoster = state.setupRoster.map(function (name) {
+      return i18n.translatePlayerName(name, target);
+    });
+    persistPlayers();
+
+    // Live-translate active digital & paper games so zero untranslated built-in words remain
+    if (state.digitalGame) {
+      persistDigital(engine.translateDigitalGame(state.digitalGame, target));
+    }
+    if (state.paperState) {
+      persistPaper(engine.translatePaperModeState(state.paperState, target));
+    }
+
+    // Live-translate module decks & drawn cards
+    state.modBoardWords = state.modBoardWords.map(function (w) {
+      return i18n.translateNoun(w, target);
+    });
+    state.modNounPool = state.modNounPool.map(function (w) {
+      return i18n.translateNoun(w, target);
+    });
+    state.modAdjDeck = state.modAdjDeck.map(function (w) {
+      return i18n.translateAdj(w, target);
+    });
+    state.modDrawnAdjs = state.modDrawnAdjs.map(function (w) {
+      return i18n.translateAdj(w, target);
+    });
+    state.customFeedback = '';
+
+    render();
   }
 
   function openSetup(target) {
     state.setupTarget = target;
     state.setupStep = 1;
-    if (target === 'paper' && (state.setupVariant === 'chameleon' || state.setupVariant === 'sydney')) {
+    const savedPrefs = storage.loadSetupPrefs();
+    state.setupVariant = savedPrefs.variant;
+    state.setupSydneyWithDingo = savedPrefs.sydneyWithDingo;
+    state.setupHandSize = savedPrefs.handSize;
+
+    if (
+      target === 'paper' &&
+      (state.setupVariant === 'chameleon' || state.setupVariant === 'sydney')
+    ) {
       state.setupVariant = 'koala';
-      if (state.setupPlayerCount > 8) state.setupPlayerCount = 8;
     }
+
+    const bounds = getVariantBounds(state.setupVariant);
+    state.setupPlayerCount = Math.max(bounds.min, Math.min(bounds.max, state.setupPlayerCount));
     persistRoute('setup-digital');
     render();
   }
@@ -172,39 +320,42 @@
   let modalRootEl;
 
   function getHeader() {
-    if (state.route === 'home') return { title: 'Кто же тут?' };
+    if (state.route === 'home') return { title: t('appTitle') };
     if (state.route === 'setup-digital') {
       return {
-        title: state.setupTarget === 'digital' ? 'Новая партия' : 'Бумага и карандаш',
+        title: state.setupTarget === 'digital' ? t('topSetupDigital') : t('topSetupPaper'),
       };
     }
     if (state.route === 'digital-game' && state.digitalGame) {
       const g = state.digitalGame;
       const tag =
         g.variant === 'chameleon'
-          ? 'Хамелеон · '
+          ? t('tagChameleon')
           : g.variant === 'dingo'
-          ? 'Динго · '
+          ? t('tagDingo')
           : g.variant === 'sydney'
-          ? 'Сидней · '
+          ? t('tagSydney')
           : '';
+      const roundStr = g.roundNumber + (g.maxRounds ? '/' + g.maxRounds : '');
       return {
-        title: 'Раунд ' + g.roundNumber + (g.maxRounds ? '/' + g.maxRounds : ''),
-        meta: tag + 'Очки: ' + g.score,
+        title: t('topRound', { round: roundStr }),
+        meta: tag + t('topScore', { score: g.score }),
       };
     }
     if (state.route === 'paper-mode' && state.paperState) {
       const p = state.paperState;
+      const roundStr = p.roundNumber + (p.maxRounds ? '/' + p.maxRounds : '');
       return {
-        title: 'Раунд ' + p.roundNumber + (p.maxRounds ? '/' + p.maxRounds : ''),
-        meta: 'Очки: ' + p.score,
+        title: t('topRound', { round: roundStr }),
+        meta: t('topScore', { score: p.score }),
       };
     }
-    return { title: 'Модули' };
+    return { title: t('topModules') };
   }
 
   function renderTopBar() {
     const h = getHeader();
+    const lang = getLang();
     const showBack = state.route === 'setup-digital' || state.route === 'modules';
     const showHome = state.route === 'digital-game' || state.route === 'paper-mode';
 
@@ -212,12 +363,16 @@
       '<div class="topbar-inner px-safe">' +
       '<div class="topbar-left">' +
       (showBack
-        ? '<button type="button" id="btn-top-back" aria-label="Назад" class="icon-btn icon-btn-left">' +
+        ? '<button type="button" id="btn-top-back" aria-label="' +
+          esc(t('ariaBack')) +
+          '" class="icon-btn icon-btn-left">' +
           icon('arrowLeft', 'ico-5') +
           '</button>'
         : '') +
       (showHome && !showBack
-        ? '<button type="button" id="btn-top-home" aria-label="Главная" class="icon-btn icon-btn-left">' +
+        ? '<button type="button" id="btn-top-home" aria-label="' +
+          esc(t('ariaHome')) +
+          '" class="icon-btn icon-btn-left">' +
           icon('home', 'ico-5') +
           '</button>'
         : '') +
@@ -230,9 +385,20 @@
         : '') +
       '</div>' +
       '</div>' +
-      '<button type="button" id="btn-top-settings" aria-label="Настройки" class="icon-btn icon-btn-right">' +
+      '<div class="topbar-actions">' +
+      '<button type="button" id="btn-top-lang" class="lang-btn" aria-label="' +
+      esc(t('ariaLangToggle')) +
+      '" title="' +
+      esc(t('ariaLangToggle')) +
+      '">' +
+      (lang === 'en' ? 'EN' : 'RU') +
+      '</button>' +
+      '<button type="button" id="btn-top-settings" aria-label="' +
+      esc(t('ariaSettings')) +
+      '" class="icon-btn icon-btn-right">' +
       icon('settings', 'ico-5') +
       '</button>' +
+      '</div>' +
       '</div>';
 
     const backBtn = document.getElementById('btn-top-back');
@@ -251,15 +417,17 @@
         render();
       });
     }
-    const settingsBtn = document.getElementById('btn-top-settings');
-    if (settingsBtn) {
-      settingsBtn.addEventListener('click', function () {
-        sound.tap();
-        state.settingsOpen = true;
-        state.confirmReinstall = false;
-        renderModals();
-      });
-    }
+    document.getElementById('btn-top-lang').addEventListener('click', function () {
+      switchLanguage(getLang() === 'en' ? 'ru' : 'en');
+    });
+    document.getElementById('btn-top-settings').addEventListener('click', function () {
+      sound.tap();
+      state.settingsOpen = true;
+      state.confirmReinstall = false;
+      state.reinstallError = '';
+      renderModals();
+      refreshOfflineCacheStatus();
+    });
   }
 
   // Reusable Hold-to-Confirm binding
@@ -269,7 +437,7 @@
     const fillEl = btnEl.querySelector('.hold-btn-fill');
     const textEl = btnEl.querySelector('.hold-btn-label');
     const defaultLabel = opts.label;
-    const holdingLabel = opts.holdingLabel || 'Держите...';
+    const holdingLabel = opts.holdingLabel || t('holdingDefault');
 
     let rafId = null;
     let startTime = 0;
@@ -322,7 +490,7 @@
     btnEl.addEventListener('pointerleave', stop);
   }
 
-  // Reusable Hold-to-Peek secret card binding (toggles inner view without destroying pointer capture)
+  // Reusable Hold-to-Peek secret card binding
   function bindHoldPeek(cardEl, onToggle) {
     if (!cardEl) return;
     let active = false;
@@ -362,26 +530,119 @@
   }
 
   /* ==================== HOME SCREEN ==================== */
+  function buildResumeBannerHtml(kind, label, sub, confirming) {
+    if (confirming) {
+      return (
+        '<section class="resume-banner">' +
+        '<div class="min-w-0">' +
+        '<div class="resume-title">' +
+        esc(t('discardConfirmPrompt')) +
+        '</div>' +
+        '<div class="resume-sub truncate">' +
+        esc(label) +
+        '</div>' +
+        '</div>' +
+        '<div class="resume-actions">' +
+        '<button type="button" data-discard-cancel="' +
+        kind +
+        '" class="btn-xs btn-outline">' +
+        esc(t('discardCancel')) +
+        '</button>' +
+        '<button type="button" data-discard-confirm="' +
+        kind +
+        '" class="btn-danger-sm">' +
+        esc(t('discardConfirm')) +
+        '</button>' +
+        '</div>' +
+        '</section>'
+      );
+    }
+
+    return (
+      '<section class="resume-banner">' +
+      '<div class="min-w-0">' +
+      '<div class="resume-title truncate">' +
+      esc(label) +
+      '</div>' +
+      '<div class="resume-sub">' +
+      esc(sub) +
+      '</div>' +
+      '</div>' +
+      '<div class="resume-actions">' +
+      '<button type="button" data-discard-ask="' +
+      kind +
+      '" class="btn-discard-icon" aria-label="' +
+      esc(t('ariaDiscardGame')) +
+      '" title="' +
+      esc(t('ariaDiscardGame')) +
+      '">' +
+      icon('trash', 'ico-4') +
+      '</button>' +
+      '<button type="button" data-resume-kind="' +
+      kind +
+      '" class="btn-resume">' +
+      icon('rotateCcw', 'ico-4') +
+      '<span>' +
+      esc(t('resumeBtn')) +
+      '</span>' +
+      '</button>' +
+      '</div>' +
+      '</section>'
+    );
+  }
+
   function renderHome() {
     const hasSavedDigital = Boolean(state.digitalGame && state.digitalGame.screen !== 'game-over');
     const hasSavedPaper = Boolean(state.paperState && state.paperState.screen !== 'paper-summary');
 
     let resumeHtml = '';
-    if (hasSavedDigital || hasSavedPaper) {
-      const label = hasSavedDigital
-        ? 'Раунд ' + state.digitalGame.roundNumber + ' · Очки: ' + state.digitalGame.score
-        : 'Бумага · Раунд ' + state.paperState.roundNumber + ' · Очки: ' + state.paperState.score;
-      resumeHtml =
-        '<section class="resume-banner">' +
+    if (hasSavedDigital) {
+      const label = t('resumeDigitalLabel', {
+        round: state.digitalGame.roundNumber,
+        score: state.digitalGame.score,
+      });
+      resumeHtml += buildResumeBannerHtml(
+        'digital',
+        label,
+        t('resumeActiveGame'),
+        state.confirmDiscardDigital
+      );
+    }
+    if (hasSavedPaper) {
+      const label = t('resumePaperLabel', {
+        round: state.paperState.roundNumber,
+        score: state.paperState.score,
+      });
+      resumeHtml += buildResumeBannerHtml(
+        'paper',
+        label,
+        t('resumeActivePaper'),
+        state.confirmDiscardPaper
+      );
+    }
+
+    // Home screen install prompt banner when available (Chromium beforeinstallprompt or iOS Safari)
+    let installBannerHtml = '';
+    if (!pwa.isInstalled && (pwa.deferredPrompt || pwa.isIOS)) {
+      installBannerHtml =
+        '<section class="install-banner">' +
+        '<div class="install-banner-left">' +
+        '<div class="icon-badge-sm badge-pond">' +
+        icon('download', 'ico-5') +
+        '</div>' +
         '<div class="min-w-0">' +
-        '<div class="resume-title truncate">' +
-        esc(label) +
+        '<div class="install-banner-title truncate">' +
+        esc(t('homeInstallTitle')) +
         '</div>' +
-        '<div class="resume-sub">Активная партия</div>' +
+        '<div class="install-banner-sub truncate">' +
+        esc(t('homeInstallSub')) +
         '</div>' +
-        '<button type="button" id="btn-home-resume" class="btn-resume">' +
-        icon('rotateCcw', 'ico-4') +
-        '<span>Продолжить</span>' +
+        '</div>' +
+        '</div>' +
+        '<button type="button" id="btn-home-install" class="btn btn-sm btn-pond shrink-0">' +
+        '<span>' +
+        esc(pwa.deferredPrompt ? t('homeInstallBtn') : t('homeInstallIosBtn')) +
+        '</span>' +
         '</button>' +
         '</section>';
     }
@@ -394,13 +655,12 @@
               '<span style="color:#F28C18;display:inline-flex">' +
               icon('trophy', 'ico-35') +
               '</span>' +
-              'Рекорд Динго: ' +
-              state.dingoRecord +
+              esc(t('homeDingoRecord', { score: state.dingoRecord })) +
               '</span>'
             : '') +
           (state.customNouns.length > 0
-            ? '<span class="metric-item metric-ochre tabular-nums">Своих слов: ' +
-              state.customNouns.length +
+            ? '<span class="metric-item metric-ochre tabular-nums">' +
+              esc(t('homeCustomWords', { count: state.customNouns.length })) +
               '</span>'
             : '') +
           '</div>'
@@ -416,13 +676,19 @@
       icon('smartphone', 'ico-5') +
       '</div>' +
       '<div class="min-w-0">' +
-      '<h2 class="hero-title">Цифровая игра</h2>' +
-      '<p class="hero-sub">Коала · Динго · Хамелеон · Сидней</p>' +
+      '<h2 class="hero-title">' +
+      esc(t('homeDigitalTitle')) +
+      '</h2>' +
+      '<p class="hero-sub">' +
+      esc(t('homeDigitalSub')) +
+      '</p>' +
       '</div>' +
       '</div>' +
       '<div class="hero-cta">' +
       icon('play', 'ico-4') +
-      '<span>Играть</span>' +
+      '<span>' +
+      esc(t('homePlay')) +
+      '</span>' +
       '</div>' +
       '</div>' +
       '<div class="hero-mascot">' +
@@ -439,11 +705,17 @@
       ui.platypusMascot('detective', 'mascot-11') +
       '</div>' +
       '<div>' +
-      '<h2 class="home-subcard-title">Бумага и карандаш</h2>' +
-      '<p class="home-subcard-desc">Лист стола, 1–8 и карты</p>' +
+      '<h2 class="home-subcard-title">' +
+      esc(t('homePaperTitle')) +
+      '</h2>' +
+      '<p class="home-subcard-desc">' +
+      esc(t('homePaperDesc')) +
+      '</p>' +
       '</div>' +
       '</div>' +
-      '<div class="home-subcard-cta bg-pond"><span>Открыть</span>' +
+      '<div class="home-subcard-cta bg-pond"><span>' +
+      esc(t('homeOpen')) +
+      '</span>' +
       icon('arrowRight', 'ico-4') +
       '</div>' +
       '</button>' +
@@ -456,15 +728,22 @@
       ui.platypusMascot('chameleon', 'mascot-11') +
       '</div>' +
       '<div>' +
-      '<h2 class="home-subcard-title">Модули</h2>' +
-      '<p class="home-subcard-desc">Колоды и свои слова</p>' +
+      '<h2 class="home-subcard-title">' +
+      esc(t('homeModulesTitle')) +
+      '</h2>' +
+      '<p class="home-subcard-desc">' +
+      esc(t('homeModulesDesc')) +
+      '</p>' +
       '</div>' +
       '</div>' +
-      '<div class="home-subcard-cta bg-ink"><span>Выбрать</span>' +
+      '<div class="home-subcard-cta bg-ink"><span>' +
+      esc(t('homeChoose')) +
+      '</span>' +
       icon('arrowRight', 'ico-4') +
       '</div>' +
       '</button>' +
       '</div>' +
+      installBannerHtml +
       '<div class="home-footer-art">' +
       ui.platypusFamily('family-home') +
       ui.pondStrip('pond-strip') +
@@ -472,12 +751,64 @@
       '</div>' +
       '</main>';
 
-    const resumeBtn = document.getElementById('btn-home-resume');
-    if (resumeBtn) {
-      resumeBtn.addEventListener('click', function () {
+    viewEl.querySelectorAll('[data-resume-kind]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const kind = btn.getAttribute('data-resume-kind');
         sound.tap();
-        persistRoute(hasSavedDigital ? 'digital-game' : 'paper-mode');
+        state.confirmDiscardDigital = false;
+        state.confirmDiscardPaper = false;
+        persistRoute(kind === 'digital' ? 'digital-game' : 'paper-mode');
         render();
+      });
+    });
+
+    viewEl.querySelectorAll('[data-discard-ask]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const kind = btn.getAttribute('data-discard-ask');
+        sound.tap();
+        if (kind === 'digital') state.confirmDiscardDigital = true;
+        else state.confirmDiscardPaper = true;
+        renderHome();
+      });
+    });
+
+    viewEl.querySelectorAll('[data-discard-cancel]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const kind = btn.getAttribute('data-discard-cancel');
+        sound.tap();
+        if (kind === 'digital') state.confirmDiscardDigital = false;
+        else state.confirmDiscardPaper = false;
+        renderHome();
+      });
+    });
+
+    viewEl.querySelectorAll('[data-discard-confirm]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const kind = btn.getAttribute('data-discard-confirm');
+        sound.tap();
+        if (kind === 'digital') {
+          state.confirmDiscardDigital = false;
+          persistDigital(null);
+        } else {
+          state.confirmDiscardPaper = false;
+          persistPaper(null);
+        }
+        renderHome();
+      });
+    });
+
+    const homeInstallBtn = document.getElementById('btn-home-install');
+    if (homeInstallBtn) {
+      homeInstallBtn.addEventListener('click', function () {
+        sound.tap();
+        if (pwa.deferredPrompt) {
+          pwa.install();
+        } else if (pwa.isIOS) {
+          state.settingsOpen = true;
+          state.showIOSHint = true;
+          renderModals();
+          refreshOfflineCacheStatus();
+        }
       });
     }
 
@@ -491,6 +822,8 @@
     });
     document.getElementById('btn-home-modules').addEventListener('click', function () {
       sound.tap();
+      state.customFeedback = '';
+      state.confirmClearCustom = false;
       persistRoute('modules');
       render();
     });
@@ -500,15 +833,16 @@
   function renderSetup() {
     const allowExtended = state.setupTarget === 'digital';
     const v = state.setupVariant;
-    const minPlayers = v === 'sydney' ? 6 : v === 'chameleon' ? 4 : 3;
-    const maxPlayers = v === 'sydney' ? 14 : v === 'chameleon' ? 10 : 8;
+    const bounds = getVariantBounds(v);
+    const minPlayers = bounds.min;
+    const maxPlayers = bounds.max;
 
     if (state.setupStep === 1) {
       const variants = [
         {
           id: 'koala',
-          title: 'Режим Коалы',
-          meta: 'Классика · 4 раунда · 3–8 игроков',
+          title: t('variantKoalaTitle'),
+          meta: t('variantKoalaMeta'),
           mascot: 'default',
           activeCls: 'active-ochre',
         },
@@ -516,24 +850,24 @@
       if (allowExtended) {
         variants.push({
           id: 'chameleon',
-          title: 'Режим Хамелеона',
-          meta: 'Предатель среди Ведущих · 4–10 игроков',
+          title: t('variantChameleonTitle'),
+          meta: t('variantChameleonMeta'),
           mascot: 'chameleon',
           activeCls: 'active-emerald',
         });
       }
       variants.push({
         id: 'dingo',
-        title: 'Режим Динго',
-        meta: 'На рекорд до первого провала · 3–8 игроков',
+        title: t('variantDingoTitle'),
+        meta: t('variantDingoMeta'),
         mascot: 'cape',
         activeCls: 'active-ochre',
       });
       if (allowExtended) {
         variants.push({
           id: 'sydney',
-          title: 'Режим Сиднея',
-          meta: 'Большая компания · 3 Ведущих · 9+ игроков',
+          title: t('variantSydneyTitle'),
+          meta: t('variantSydneyMeta'),
           mascot: 'happy',
           activeCls: 'active-pond',
         });
@@ -565,7 +899,9 @@
       const sydneyDingoHtml =
         v === 'sydney'
           ? '<label class="checkbox-row">' +
-            '<span>Вместе с режимом Динго (на рекорд)</span>' +
+            '<span>' +
+            esc(t('sydneyWithDingoLabel')) +
+            '</span>' +
             '<input type="checkbox" id="chk-sydney-dingo"' +
             (state.setupSydneyWithDingo ? ' checked' : '') +
             ' />' +
@@ -573,16 +909,18 @@
           : '';
 
       const handOpts = [
-        { size: 8, label: '8 карт', sub: 'Обычный' },
-        { size: 6, label: '6 карт', sub: 'Сложнее' },
-        { size: 4, label: '4 карты', sub: 'Хардкор' },
+        { size: 8, label: t('hand8'), sub: t('hand8Sub') },
+        { size: 6, label: t('hand6'), sub: t('hand6Sub') },
+        { size: 4, label: t('hand4'), sub: t('hand4Sub') },
       ];
 
       viewEl.innerHTML =
         '<main class="page page-3xl px-safe page-pad-lg">' +
         '<div class="stack-4 anim-slide-left">' +
         '<div class="step-header">' +
-        '<h1 class="page-h1">Режим и карты</h1>' +
+        '<h1 class="page-h1">' +
+        esc(t('setupStep1Title')) +
+        '</h1>' +
         '<span class="step-counter tabular-nums">1 / 2</span>' +
         '</div>' +
         '<div class="grid-1-sm-2">' +
@@ -590,7 +928,9 @@
         '</div>' +
         sydneyDingoHtml +
         '<div class="stack-2">' +
-        '<div class="label-xs">Карт прилагательных на старте</div>' +
+        '<div class="label-xs">' +
+        esc(t('handSizeLabel')) +
+        '</div>' +
         '<div class="seg-3">' +
         handOpts
           .map(function (opt) {
@@ -601,10 +941,10 @@
               (state.setupHandSize === opt.size ? 'active' : '') +
               '">' +
               '<span class="seg-btn-main tabular-nums">' +
-              opt.label +
+              esc(opt.label) +
               '</span>' +
               '<span class="seg-btn-sub">' +
-              opt.sub +
+              esc(opt.sub) +
               '</span>' +
               '</button>'
             );
@@ -616,7 +956,9 @@
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-3xl">' +
         '<button type="button" id="btn-setup-next" class="btn btn-full btn-ochre">' +
-        '<span>Далее: игроки</span>' +
+        '<span>' +
+        esc(t('btnNextPlayers')) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -634,6 +976,8 @@
           if (nextV !== 'sydney' && nextV !== 'chameleon' && target > 8) target = 8;
           state.setupPlayerCount = target;
           persistPlayers();
+          if (allowExtended) persistSetupPrefs();
+          else storage.saveSetupPrefs(Object.assign(storage.loadSetupPrefs(), { handSize: state.setupHandSize }));
           renderSetup();
         });
       });
@@ -642,6 +986,7 @@
       if (chk) {
         chk.addEventListener('change', function () {
           state.setupSydneyWithDingo = chk.checked;
+          if (allowExtended) persistSetupPrefs();
         });
       }
 
@@ -649,6 +994,8 @@
         btn.addEventListener('click', function () {
           sound.tap();
           state.setupHandSize = Number(btn.getAttribute('data-hand'));
+          if (allowExtended) persistSetupPrefs();
+          else storage.saveSetupPrefs(Object.assign(storage.loadSetupPrefs(), { handSize: state.setupHandSize }));
           renderSetup();
         });
       });
@@ -666,29 +1013,32 @@
     const count = state.setupPlayerCount;
     let roleSummary = '';
     if (v === 'sydney') {
-      roleSummary = '3 Ведущих · остальные Искатели';
+      roleSummary = t('roleSummarySydney');
     } else if (v === 'chameleon') {
       roleSummary =
         count === 4
-          ? '1 Искатель · 3 Ведущих (1 Хамелеон)'
-          : '2 Искателя · ' + (count - 2) + ' Ведущих (1 Хамелеон)';
+          ? t('roleSummaryCham4')
+          : t('roleSummaryChamMany', { guides: count - 2 });
     } else {
-      roleSummary = count === 3 ? '1 Искатель · 2 Ведущих' : '2 Искателя · ' + (count - 2) + ' Ведущих';
+      roleSummary =
+        count === 3
+          ? t('roleSummaryStd3')
+          : t('roleSummaryStdMany', { guides: count - 2 });
     }
 
     const singleSeeker = count === 3 || (v === 'chameleon' && count === 4);
     let playersHtml = '';
     for (let i = 0; i < count; i++) {
-      let roleHint = 'Ведущий';
+      let roleHint = t('roleGuide');
       let isSeeker = false;
       if (v === 'sydney') {
-        roleHint = 'Участник';
+        roleHint = t('roleParticipant');
       } else if (singleSeeker) {
         isSeeker = i === 0;
-        roleHint = isSeeker ? 'Искатель (жетон)' : 'Ведущий';
+        roleHint = isSeeker ? t('roleSeekerToken') : t('roleGuide');
       } else {
         isSeeker = i <= 1;
-        roleHint = i === 0 ? '1-й Искатель' : i === 1 ? '2-й Искатель' : 'Ведущий';
+        roleHint = i === 0 ? t('roleSeeker1') : i === 1 ? t('roleSeeker2') : t('roleGuide');
       }
 
       playersHtml +=
@@ -703,8 +1053,8 @@
         i +
         '" value="' +
         esc(state.setupRoster[i] || '') +
-        '" placeholder="Игрок ' +
-        (i + 1) +
+        '" placeholder="' +
+        esc(t('playerPlaceholder', { num: i + 1 })) +
         '" maxlength="24" />' +
         '<div class="player-role ' +
         (isSeeker ? 'seeker' : '') +
@@ -719,7 +1069,9 @@
       '<main class="page page-3xl px-safe page-pad-lg">' +
       '<div class="stack-4 anim-slide-right">' +
       '<div class="step-header">' +
-      '<h1 class="page-h1">Игроки по кругу</h1>' +
+      '<h1 class="page-h1">' +
+      esc(t('setupStep2Title')) +
+      '</h1>' +
       '<span class="step-counter tabular-nums">2 / 2</span>' +
       '</div>' +
       '<div class="counter-card">' +
@@ -732,7 +1084,9 @@
       '</div>' +
       '</div>' +
       '<div class="counter-controls">' +
-      '<button type="button" id="btn-p-dec" class="counter-btn" aria-label="Уменьшить"' +
+      '<button type="button" id="btn-p-dec" class="counter-btn" aria-label="' +
+      esc(t('ariaDecrease')) +
+      '"' +
       (count <= minPlayers ? ' disabled' : '') +
       '>' +
       icon('minus', 'ico-4') +
@@ -740,7 +1094,9 @@
       '<span class="counter-val tabular-nums">' +
       count +
       '</span>' +
-      '<button type="button" id="btn-p-inc" class="counter-btn" aria-label="Увеличить"' +
+      '<button type="button" id="btn-p-inc" class="counter-btn" aria-label="' +
+      esc(t('ariaIncrease')) +
+      '"' +
       (count >= maxPlayers ? ' disabled' : '') +
       '>' +
       icon('plus', 'ico-4') +
@@ -753,9 +1109,13 @@
       '</div>' +
       '<div class="bottom-bar px-safe pb-safe">' +
       '<div class="bottom-bar-inner page-3xl">' +
-      '<button type="button" id="btn-setup-back" class="btn btn-outline">Назад</button>' +
+      '<button type="button" id="btn-setup-back" class="btn btn-outline">' +
+      esc(t('btnBack')) +
+      '</button>' +
       '<button type="button" id="btn-setup-launch" class="btn btn-flex btn-ochre">' +
-      '<span>Раздать карты</span>' +
+      '<span>' +
+      esc(t('btnDealCards')) +
+      '</span>' +
       icon('arrowRight', 'ico-5') +
       '</button>' +
       '</div>' +
@@ -796,13 +1156,15 @@
 
     document.getElementById('btn-setup-launch').addEventListener('click', function () {
       sound.cardFlip();
+      const lang = getLang();
       const cleaned = [];
       for (let i = 0; i < state.setupPlayerCount; i++) {
-        const val = (state.setupRoster[i] || '').trim() || 'Игрок ' + (i + 1);
+        const val = (state.setupRoster[i] || '').trim() || t('playerPlaceholder', { num: i + 1 });
         cleaned.push(val);
         state.setupRoster[i] = val;
       }
       persistPlayers();
+      if (state.setupTarget === 'digital') persistSetupPrefs();
 
       if (state.setupTarget === 'digital') {
         const created = engine.createDigitalGame({
@@ -811,6 +1173,7 @@
           handSize: state.setupHandSize,
           playerNames: cleaned,
           customNouns: state.customNouns,
+          lang,
         });
         state.selectedCardIdx = null;
         state.selectedSlotsToEliminate = [];
@@ -825,10 +1188,10 @@
           handSize: state.setupHandSize,
           playerNames: cleaned,
           customNouns: state.customNouns,
+          lang,
         });
         state.paperRevealHand = false;
         state.paperDrawnExtraWord = null;
-        state.paperChangedSlotHint = null;
         persistPaper(createdPaper);
         persistRoute('paper-mode');
       }
@@ -846,6 +1209,7 @@
       return;
     }
 
+    const lang = getLang();
     const isDingoStyle = g.variant === 'dingo' || (g.variant === 'sydney' && g.sydneyWithDingo);
     const isChameleonMode = g.variant === 'chameleon';
     const currentGuideIdx = g.guideIndices[g.currentGuidePointer];
@@ -868,10 +1232,12 @@
         '<main class="page page-3xl px-safe page-pad stack-35 anim-screen">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">' +
         '<div>' +
-        '<h1 class="font-display" style="font-size:1.25rem;font-weight:700">Выберите 3 Ведущих</h1>' +
-        '<span class="text-pond-dark font-semibold tabular-nums" style="font-size:0.75rem">По ' +
-        g.sydneyCurrentHandSize +
-        ' карт каждому</span>' +
+        '<h1 class="font-display" style="font-size:1.25rem;font-weight:700">' +
+        esc(t('sydneyPickTitle')) +
+        '</h1>' +
+        '<span class="text-pond-dark font-semibold tabular-nums" style="font-size:0.75rem">' +
+        esc(i18n.formatCardsEach(g.sydneyCurrentHandSize, lang)) +
+        '</span>' +
         '</div>' +
         ui.platypusMascot('happy', 'mascot-12 shrink-0') +
         '</div>' +
@@ -888,11 +1254,9 @@
               '<span class="truncate">' +
               esc(p.name) +
               '</span>' +
-              (chosen
-                ? '<span class="text-ochre-dark shrink-0" style="display:inline-flex">' +
-                  icon('check', 'ico-4') +
-                  '</span>'
-                : '') +
+              '<span class="sydney-check text-ochre-dark shrink-0" style="display:inline-flex">' +
+              (chosen ? icon('check', 'ico-4') : '') +
+              '</span>' +
               '</button>'
             );
           })
@@ -903,9 +1267,9 @@
         '<button type="button" id="btn-sydney-confirm" class="btn btn-full btn-ochre"' +
         (sel.length !== 3 ? ' disabled' : '') +
         '>' +
-        '<span>Выбрано ' +
-        sel.length +
-        ' / 3</span>' +
+        '<span id="sydney-count-lbl">' +
+        esc(t('sydneyPickedCount', { count: sel.length })) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -922,14 +1286,27 @@
           } else if (state.sydneySelection.length < 3) {
             state.sydneySelection.push(idx);
           }
-          renderDigital();
+          // Targeted DOM update without replaying anim-screen
+          viewEl.querySelectorAll('[data-sydney-idx]').forEach(function (el) {
+            const i = Number(el.getAttribute('data-sydney-idx'));
+            const isChosen = state.sydneySelection.indexOf(i) !== -1;
+            el.classList.toggle('chosen', isChosen);
+            const chk = el.querySelector('.sydney-check');
+            if (chk) chk.innerHTML = isChosen ? icon('check', 'ico-4') : '';
+          });
+          const confirmBtn = document.getElementById('btn-sydney-confirm');
+          const countLbl = document.getElementById('sydney-count-lbl');
+          if (confirmBtn) confirmBtn.disabled = state.sydneySelection.length !== 3;
+          if (countLbl) {
+            countLbl.textContent = t('sydneyPickedCount', { count: state.sydneySelection.length });
+          }
         });
       });
 
       document.getElementById('btn-sydney-confirm').addEventListener('click', function () {
         if (state.sydneySelection.length !== 3) return;
         sound.cardFlip();
-        persistDigital(engine.assignSydneyGuides(g, state.sydneySelection));
+        persistDigital(engine.assignSydneyGuides(g, state.sydneySelection, lang));
         render();
       });
       return;
@@ -940,10 +1317,14 @@
       viewEl.innerHTML =
         '<main class="page page-4xl px-safe page-pad stack-3 anim-screen">' +
         '<div class="roles-strip">' +
-        '<div class="min-w-0 truncate"><span class="text-ochre-dark font-bold">Искатели: </span><span class="font-semibold">' +
+        '<div class="min-w-0 truncate"><span class="text-ochre-dark font-bold">' +
+        esc(t('seekersLabel')) +
+        '</span><span class="font-semibold">' +
         esc(seekerNames.join(', ')) +
         '</span></div>' +
-        '<div class="min-w-0 truncate"><span class="text-pond-dark font-bold">Ведущие: </span><span class="font-semibold">' +
+        '<div class="min-w-0 truncate"><span class="text-pond-dark font-bold">' +
+        esc(t('guidesLabel')) +
+        '</span><span class="font-semibold">' +
         esc(guideNames.join(', ')) +
         '</span></div>' +
         '</div>' +
@@ -973,9 +1354,7 @@
         '<div style="display:flex;flex-direction:column;align-items:center;gap:0.25rem;text-align:center">' +
         ui.pondStrip('pond-strip') +
         '<span style="font-size:0.6875rem;color:var(--slate-400)">' +
-        (isChameleonMode
-          ? 'Среди Ведущих 1 тайный Хамелеон — слово узнаете на своём ходу'
-          : 'Нажмите на незнакомое слово для замены') +
+        esc(isChameleonMode ? t('boardHintChameleon') : t('boardHintSwap')) +
         '</span>' +
         '</div>' +
         '<div class="bottom-bar px-safe pb-safe">' +
@@ -984,7 +1363,7 @@
         (isChameleonMode ? 'btn-emerald' : 'btn-ochre') +
         '">' +
         '<span>' +
-        (isChameleonMode ? 'К первому Ведущему' : 'Вытянуть тайное число') +
+        esc(isChameleonMode ? t('btnToFirstGuide') : t('btnDrawSecret')) +
         '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
@@ -1019,27 +1398,37 @@
       viewEl.innerHTML =
         '<main class="page page-xl px-safe page-pad secret-center stack-4 anim-screen">' +
         '<div>' +
-        '<h1 class="page-h1">Только для Ведущих</h1>' +
-        '<p class="text-muted" style="font-size:0.75rem;margin-top:0.25rem">Не смотрят: ' +
-        esc(seekerNames.join(', ')) +
+        '<h1 class="page-h1">' +
+        esc(t('secretOnlyGuides')) +
+        '</h1>' +
+        '<p class="text-muted" style="font-size:0.75rem;margin-top:0.25rem">' +
+        esc(t('secretNotLooking', { names: seekerNames.join(', ') })) +
         '</p>' +
         '</div>' +
         '<button type="button" id="secret-hold-card" class="secret-card">' +
-        '<span id="secret-top-lbl" style="font-size:0.75rem;font-weight:600;opacity:0.85">Карта 1–8</span>' +
+        '<span id="secret-top-lbl" style="font-size:0.75rem;font-weight:600;opacity:0.85">' +
+        esc(t('card1to8')) +
+        '</span>' +
         '<div id="secret-mid" style="display:flex;flex-direction:column;align-items:center;gap:0.5rem">' +
         ui.platypusMascot('cape', 'mascot-28') +
-        '<span class="text-ochre-dark font-semibold" style="font-size:0.75rem">Удерживайте, чтобы увидеть</span>' +
+        '<span class="text-ochre-dark font-semibold" style="font-size:0.75rem">' +
+        esc(t('holdToSee')) +
+        '</span>' +
         '</div>' +
         '<span id="secret-bot-lbl" style="display:inline-flex;align-items:center;gap:0.375rem;font-size:0.75rem;font-weight:600;z-index:2">' +
         icon('eye', 'ico-4') +
-        '<span>Зажмите карту</span>' +
+        '<span>' +
+        esc(t('holdCard')) +
+        '</span>' +
         '</span>' +
         '<div id="secret-peek-wrap"></div>' +
         '</button>' +
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-xl">' +
         '<button type="button" id="btn-to-guide" class="btn btn-full btn-ink">' +
-        '<span>К Ведущему</span>' +
+        '<span>' +
+        esc(t('btnToGuide')) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -1054,7 +1443,7 @@
 
       bindHoldPeek(cardEl, function (isHolding) {
         if (isHolding) {
-          topLbl.textContent = 'Загаданное слово';
+          topLbl.textContent = t('secretWordTitle');
           midEl.innerHTML =
             '<div class="secret-big-num tabular-nums">' +
             g.secretSlot +
@@ -1062,14 +1451,16 @@
             '<div class="secret-word">' +
             esc(secretSlotObj.word) +
             '</div>';
-          botLbl.innerHTML = icon('eyeOff', 'ico-4') + '<span>Отпустите, чтобы скрыть</span>';
+          botLbl.innerHTML = icon('eyeOff', 'ico-4') + '<span>' + esc(t('releaseToHide')) + '</span>';
           peekWrap.innerHTML = ui.peekingPlatypus('peeking-abs');
         } else {
-          topLbl.textContent = 'Карта 1–8';
+          topLbl.textContent = t('card1to8');
           midEl.innerHTML =
             ui.platypusMascot('cape', 'mascot-28') +
-            '<span class="text-ochre-dark font-semibold" style="font-size:0.75rem">Удерживайте, чтобы увидеть</span>';
-          botLbl.innerHTML = icon('eye', 'ico-4') + '<span>Зажмите карту</span>';
+            '<span class="text-ochre-dark font-semibold" style="font-size:0.75rem">' +
+            esc(t('holdToSee')) +
+            '</span>';
+          botLbl.innerHTML = icon('eye', 'ico-4') + '<span>' + esc(t('holdCard')) + '</span>';
           peekWrap.innerHTML = '';
         }
       });
@@ -1083,7 +1474,7 @@
       return;
     }
 
-    // 3. Guide gate (with hold-to-open protection & always-visible mini board)
+    // 3. Guide gate
     if (g.screen === 'guide-gate') {
       const miniBoardHtml = g.board
         .map(function (slot) {
@@ -1100,24 +1491,26 @@
         })
         .join('');
 
+      const holdLabel = t('holdIAm', { name: currentGuide.name });
+
       viewEl.innerHTML =
         '<main class="page page-xl px-safe page-pad-lg stack-4 anim-screen">' +
         '<div class="panel panel-border-2 panel-pond" style="display:flex;align-items:center;justify-content:space-between;gap:1rem">' +
         '<div class="min-w-0 stack-2">' +
         '<div class="text-pond-dark font-bold" style="font-size:0.75rem">' +
-        (isChameleonMode ? 'Личный ход · Роль скрыта' : 'Ход Ведущего') +
+        esc(isChameleonMode ? t('guideTurnPrivate') : t('guideTurnLabel')) +
         '</div>' +
         '<h1 class="page-h1-xl truncate">' +
         esc(currentGuide.name) +
         '</h1>' +
-        '<p class="text-muted" style="font-size:0.75rem">Передайте телефон игроку ' +
-        esc(currentGuide.name) +
+        '<p class="text-muted" style="font-size:0.75rem">' +
+        esc(t('passPhoneTo', { name: currentGuide.name })) +
         '</p>' +
         '</div>' +
         ui.platypusMascot(isChameleonMode ? 'chameleon' : 'default', 'mascot-24 shrink-0') +
         '</div>' +
         (g.lastGuidePassed
-          ? '<div class="notice-ochre">Прошлый Ведущий спасовал — нужно сыграть карту.</div>'
+          ? '<div class="notice-ochre">' + esc(t('lastGuidePassedNotice')) + '</div>'
           : '') +
         '<div class="mini-board-grid" style="opacity:0.88">' +
         miniBoardHtml +
@@ -1128,8 +1521,8 @@
         '<span class="hold-btn-fill"></span>' +
         '<span class="hold-btn-content">' +
         icon('fingerprint', 'ico-5') +
-        '<span class="hold-btn-label">Удерживайте: я ' +
-        esc(currentGuide.name) +
+        '<span class="hold-btn-label">' +
+        esc(holdLabel) +
         '</span>' +
         '</span>' +
         '</button>' +
@@ -1138,8 +1531,8 @@
         '</main>';
 
       bindHoldConfirm(document.getElementById('btn-hold-guide'), {
-        label: 'Удерживайте: я ' + currentGuide.name,
-        holdingLabel: 'Открываем карты...',
+        label: holdLabel,
+        holdingLabel: t('holdingOpenCards'),
         onComplete: function () {
           state.selectedCardIdx = null;
           persistDigital(Object.assign({}, g, { screen: 'guide-turn' }));
@@ -1150,17 +1543,19 @@
       return;
     }
 
-    // 4. Guide turn (board always visible + Chameleon secret banner)
+    // 4. Guide turn
     if (g.screen === 'guide-turn') {
       const targetHtml = isCurrentGuideChameleon
         ? '<section class="chameleon-banner">' +
           '<div class="min-w-0">' +
           '<div style="font-size:0.6875rem;font-weight:700;color:#D1FAE5;display:flex;align-items:center;gap:0.25rem">' +
           icon('shieldAlert', 'ico-35') +
-          '<span>ТЫ ХАМЕЛЕОН · Слово скрыто!</span>' +
+          '<span>' +
+          esc(t('youAreChameleon')) +
+          '</span>' +
           '</div>' +
           '<div class="font-display font-bold" style="font-size:0.9375rem;line-height:1.25;margin-top:0.125rem">' +
-          'Подстройся под подсказки или запутай Искателей' +
+          esc(t('chameleonAdvice')) +
           '</div>' +
           '</div>' +
           ui.platypusMascot('chameleon', 'mascot-12 shrink-0') +
@@ -1199,7 +1594,8 @@
       const cluesLineHtml =
         g.currentClues.length > 0
           ? '<div class="truncate" style="font-size:0.75rem;color:var(--slate-500);padding:0 0.125rem">' +
-            'Подсказки: <span class="font-semibold text-pond-dark">' +
+            esc(t('cluesPrefix')) +
+            '<span class="font-semibold text-pond-dark">' +
             esc(
               g.currentClues
                 .map(function (c) {
@@ -1241,12 +1637,16 @@
         (g.lastGuidePassed || g.guideIndices.length < 2 ? ' disabled' : '') +
         '>' +
         icon('skipForward', 'ico-4') +
-        '<span>Пас</span>' +
+        '<span>' +
+        esc(t('btnPass')) +
+        '</span>' +
         '</button>' +
         '<button type="button" id="btn-guide-play" class="btn btn-flex btn-pond"' +
         (state.selectedCardIdx === null ? ' disabled' : '') +
         '>' +
-        '<span>Выложить подсказку</span>' +
+        '<span>' +
+        esc(t('btnPlayClue')) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -1258,7 +1658,6 @@
           sound.tap();
           const idx = Number(btn.getAttribute('data-card-idx'));
           state.selectedCardIdx = state.selectedCardIdx === idx ? null : idx;
-          // Update selected classes without full animation replay
           viewEl.querySelectorAll('[data-card-idx]').forEach(function (el) {
             const i = Number(el.getAttribute('data-card-idx'));
             el.classList.toggle('selected', i === state.selectedCardIdx);
@@ -1279,7 +1678,7 @@
       document.getElementById('btn-guide-play').addEventListener('click', function () {
         if (state.selectedCardIdx === null) return;
         sound.clueReveal();
-        const next = engine.playGuideClue(g, state.selectedCardIdx);
+        const next = engine.playGuideClue(g, state.selectedCardIdx, lang);
         state.selectedCardIdx = null;
         persistDigital(next);
         render();
@@ -1294,14 +1693,14 @@
         '<main class="page page-xl px-safe page-pad-lg stack-4 anim-screen">' +
         '<div class="clue-hero anim-clue-pop">' +
         '<div class="min-w-0 stack-2" style="z-index:2">' +
-        '<div style="font-size:0.75rem;font-weight:700;opacity:0.85">Подсказка · ' +
-        esc(g.lastClue.guideName) +
+        '<div style="font-size:0.75rem;font-weight:700;opacity:0.85">' +
+        esc(t('clueFrom', { name: g.lastClue.guideName })) +
         '</div>' +
-        '<div class="clue-hero-title">Утконос — ' +
-        esc(g.lastClue.word.toLowerCase()) +
-        '!</div>' +
-        '<div style="font-size:0.75rem;opacity:0.88;padding-top:0.25rem">Ход Искателей: ' +
-        esc(seekerNames.join(', ')) +
+        '<div class="clue-hero-title">' +
+        esc(t('clueHeroPhrase', { word: g.lastClue.word.toLowerCase() })) +
+        '</div>' +
+        '<div style="font-size:0.75rem;opacity:0.88;padding-top:0.25rem">' +
+        esc(t('seekersTurnOf', { names: seekerNames.join(', ') })) +
         '</div>' +
         '</div>' +
         ui.platypusMascot('happy', 'mascot-24 shrink-0') +
@@ -1309,7 +1708,9 @@
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-xl">' +
         '<button type="button" id="btn-to-seekers" class="btn btn-full btn-ochre">' +
-        '<span>Исключить лишнее</span>' +
+        '<span>' +
+        esc(t('btnEliminate')) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -1372,9 +1773,9 @@
             '<span class="noun-card-num tabular-nums">' +
             slot.slotNumber +
             '</span>' +
-            (isSel
-              ? '<span class="text-red" style="display:inline-flex">' + icon('xCircle', 'ico-4') + '</span>'
-              : '') +
+            '<span class="elim-x text-red" style="display:inline-flex">' +
+            (isSel ? icon('xCircle', 'ico-4') : '') +
+            '</span>' +
             '</div>' +
             '<div class="noun-card-word">' +
             esc(slot.word) +
@@ -1402,12 +1803,12 @@
         '<button type="button" id="btn-elim-confirm" class="btn btn-full btn-ink"' +
         (selCount < 1 ? ' disabled' : '') +
         '>' +
-        '<span>' +
-        (selCount === 0
-          ? 'Выберите 1–2 слова'
-          : 'Кукабарра! Убрать (' + selCount + ')') +
+        '<span id="elim-btn-lbl">' +
+        esc(selCount === 0 ? t('btnSelect1to2') : t('btnKookaburra', { count: selCount })) +
         '</span>' +
+        '<span id="elim-btn-ico" style="display:inline-flex">' +
         (selCount > 0 ? icon('arrowRight', 'ico-5') : '') +
+        '</span>' +
         '</button>' +
         '</div>' +
         '</div>' +
@@ -1427,7 +1828,21 @@
           } else {
             prev.push(num);
           }
-          renderDigital();
+          // Targeted DOM update without replaying anim-screen
+          viewEl.querySelectorAll('[data-elim-slot]').forEach(function (el) {
+            const n = Number(el.getAttribute('data-elim-slot'));
+            const isSel = state.selectedSlotsToEliminate.indexOf(n) !== -1;
+            el.classList.toggle('noun-card-selected', isSel);
+            const xEl = el.querySelector('.elim-x');
+            if (xEl) xEl.innerHTML = isSel ? icon('xCircle', 'ico-4') : '';
+          });
+          const cnt = state.selectedSlotsToEliminate.length;
+          const confirmBtn = document.getElementById('btn-elim-confirm');
+          const lbl = document.getElementById('elim-btn-lbl');
+          const ico = document.getElementById('elim-btn-ico');
+          if (confirmBtn) confirmBtn.disabled = cnt < 1;
+          if (lbl) lbl.textContent = cnt === 0 ? t('btnSelect1to2') : t('btnKookaburra', { count: cnt });
+          if (ico) ico.innerHTML = cnt > 0 ? icon('arrowRight', 'ico-5') : '';
         });
       });
 
@@ -1479,7 +1894,7 @@
                     })
                     .join(' · ')
                 )
-              : 'Спасовал / не ходил') +
+              : esc(t('guidePassedNoClue'))) +
             '</div>' +
             '</div>' +
             '<div class="radio-dot ' +
@@ -1499,12 +1914,18 @@
         '<div class="font-bold ' +
         (g.pendingWordFound ? 'text-emerald' : 'text-red') +
         '" style="font-size:0.75rem">' +
-        (g.pendingWordFound
-          ? 'Слово найдено (+1): ' + esc(secretSlotObj.word)
-          : 'Слово потеряно (0): ' + esc(secretSlotObj.word)) +
+        esc(
+          g.pendingWordFound
+            ? t('chameleonWordFound', { word: secretSlotObj.word })
+            : t('chameleonWordLost', { word: secretSlotObj.word })
+        ) +
         '</div>' +
-        '<h1 class="font-display" style="font-size:1.375rem;font-weight:800">Кто был Хамелеоном?</h1>' +
-        '<p class="text-muted" style="font-size:0.75rem">Обсудите подсказки и выберите подозреваемого (+1 очко за разоблачение)</p>' +
+        '<h1 class="font-display" style="font-size:1.375rem;font-weight:800">' +
+        esc(t('whoWasChameleon')) +
+        '</h1>' +
+        '<p class="text-muted" style="font-size:0.75rem">' +
+        esc(t('chameleonVoteHint')) +
+        '</p>' +
         '</div>' +
         ui.platypusMascot('chameleon', 'mascot-18 shrink-0') +
         '</section>' +
@@ -1516,7 +1937,9 @@
         '<button type="button" id="btn-vote-reveal" class="btn btn-full btn-emerald"' +
         (state.accusedGuideIdx === null ? ' disabled' : '') +
         '>' +
-        '<span>Раскрыть Хамелеона</span>' +
+        '<span>' +
+        esc(t('btnRevealChameleon')) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -1527,7 +1950,18 @@
         btn.addEventListener('click', function () {
           sound.tap();
           state.accusedGuideIdx = Number(btn.getAttribute('data-accuse-idx'));
-          renderDigital();
+          // Targeted DOM update without replaying anim-screen
+          viewEl.querySelectorAll('[data-accuse-idx]').forEach(function (el) {
+            const idx = Number(el.getAttribute('data-accuse-idx'));
+            const isSel = state.accusedGuideIdx === idx;
+            el.classList.toggle('selected', isSel);
+            const dot = el.querySelector('.radio-dot');
+            if (dot) {
+              dot.classList.toggle('checked', isSel);
+              dot.innerHTML = isSel ? icon('check', 'ico-35') : '';
+            }
+          });
+          document.getElementById('btn-vote-reveal').disabled = state.accusedGuideIdx === null;
         });
       });
 
@@ -1545,7 +1979,7 @@
       return;
     }
 
-    // 7. Round result
+    // 7. Round result (with explicit 2-part Chameleon breakdown)
     if (g.screen === 'round-result') {
       const latestSummary = g.history[g.history.length - 1];
       const won = g.lastRoundWon === true;
@@ -1554,33 +1988,71 @@
         (isDingoStyle && !won) ||
         (!isDingoStyle && g.maxRounds !== null && g.roundNumber >= g.maxRounds);
 
-      const titleText = isChameleonMode
-        ? latestSummary && latestSummary.chameleonCaught
-          ? 'Хамелеон пойман!'
-          : 'Хамелеон сбежал!'
-        : won
-        ? 'Утконос найден!'
-        : 'Это был утконос';
+      const wordFound = latestSummary ? Boolean(latestSummary.won) : won;
+      const chamCaught = latestSummary ? Boolean(latestSummary.chameleonCaught) : false;
+
+      let titleText = '';
+      if (isChameleonMode) {
+        if (wordFound && chamCaught) titleText = t('resPerfectRound');
+        else if (wordFound && !chamCaught) titleText = t('resPartialWordOnly');
+        else if (!wordFound && chamCaught) titleText = t('resPartialChamOnly');
+        else titleText = t('resRoundFailed');
+      } else {
+        titleText = won ? t('resPlatypusFound') : t('resThatWasPlatypus');
+      }
 
       const mascotVar = isChameleonMode
-        ? latestSummary && latestSummary.chameleonCaught
+        ? points === 2
           ? 'happy'
-          : 'chameleon'
+          : chamCaught
+          ? 'detective'
+          : wordFound
+          ? 'chameleon'
+          : 'oops'
         : won
         ? 'happy'
         : 'oops';
 
-      const chameleonInfoHtml =
-        isChameleonMode && latestSummary && latestSummary.chameleonName
-          ? '<section class="panel" style="background:var(--emerald-50);border-color:rgba(16,185,129,0.4);padding:0.75rem 1rem;display:flex;align-items:center;justify-content:space-between;gap:0.5rem;font-size:0.875rem">' +
-            '<span>Хамелеоном был: <strong>' +
-            esc(latestSummary.chameleonName) +
-            '</strong></span>' +
-            '<span class="font-bold ' +
-            (latestSummary.chameleonCaught ? 'text-emerald' : 'text-red') +
-            '" style="font-size:0.75rem">' +
-            (latestSummary.chameleonCaught ? 'Разоблачён (+1)' : 'Ушёл (0)') +
+      const chameleonBreakdownHtml =
+        isChameleonMode && latestSummary
+          ? '<section class="breakdown-card">' +
+            '<div class="breakdown-row">' +
+            '<div class="min-w-0">' +
+            '<div class="text-muted" style="font-size:0.6875rem;font-weight:600">' +
+            esc(t('breakdownWordLabel')) +
+            '</div>' +
+            '<div class="font-display font-bold truncate">#' +
+            g.secretSlot +
+            ' ' +
+            esc(secretSlotObj.word) +
+            '</div>' +
+            '</div>' +
+            '<span class="breakdown-badge ' +
+            (wordFound ? 'win' : 'lose') +
+            '">' +
+            esc(wordFound ? t('breakdownWordFound') : t('breakdownWordLost')) +
             '</span>' +
+            '</div>' +
+            '<div class="breakdown-row">' +
+            '<div class="min-w-0">' +
+            '<div class="text-muted" style="font-size:0.6875rem;font-weight:600">' +
+            esc(t('breakdownChamLabel')) +
+            '</div>' +
+            '<div class="font-display font-bold truncate">' +
+            esc(latestSummary.chameleonName || '—') +
+            '</div>' +
+            (!chamCaught && latestSummary.accusedName
+              ? '<div class="text-muted truncate" style="font-size:0.75rem">' +
+                esc(t('breakdownAccused', { name: latestSummary.accusedName })) +
+                '</div>'
+              : '') +
+            '</div>' +
+            '<span class="breakdown-badge ' +
+            (chamCaught ? 'win' : 'lose') +
+            '">' +
+            esc(chamCaught ? t('breakdownChamCaught') : t('breakdownChamEscaped')) +
+            '</span>' +
+            '</div>' +
             '</section>'
           : '';
 
@@ -1596,7 +2068,7 @@
             (fromChameleon ? 'font-bold text-emerald' : 'text-muted') +
             '" style="font-size:0.75rem">' +
             esc(clue.guideName) +
-            (fromChameleon ? ' (Хамелеон)' : '') +
+            (fromChameleon ? esc(t('chameleonTag')) : '') +
             '</span>' +
             '</div>'
           );
@@ -1610,23 +2082,23 @@
         '<div class="min-w-0 stack-2">' +
         '<div class="font-bold ' +
         (points > 0 ? 'text-emerald' : 'text-red') +
-        '" style="font-size:0.75rem">+' +
-        points +
-        ' ' +
-        (points === 1 ? 'очко' : points === 2 ? 'очка' : 'очков') +
+        '" style="font-size:0.75rem">' +
+        esc(i18n.formatPoints(points, lang)) +
         '</div>' +
         '<h1 class="page-h1">' +
         esc(titleText) +
         '</h1>' +
-        '<div class="font-display font-bold text-ochre-dark" style="font-size:1.125rem">#' +
-        g.secretSlot +
-        ' ' +
-        esc(secretSlotObj.word) +
-        '</div>' +
+        (!isChameleonMode
+          ? '<div class="font-display font-bold text-ochre-dark" style="font-size:1.125rem">#' +
+            g.secretSlot +
+            ' ' +
+            esc(secretSlotObj.word) +
+            '</div>'
+          : '') +
         '</div>' +
         ui.platypusMascot(mascotVar, 'mascot-22 shrink-0') +
         '</section>' +
-        chameleonInfoHtml +
+        chameleonBreakdownHtml +
         '<section class="list-card">' +
         cluesListHtml +
         '</section>' +
@@ -1634,7 +2106,7 @@
         '<div class="bottom-bar-inner page-xl">' +
         '<button type="button" id="btn-next-round" class="btn btn-full btn-ochre">' +
         '<span>' +
-        (isFinal ? 'Итоги партии' : 'Раунд ' + (g.roundNumber + 1)) +
+        esc(isFinal ? t('btnGameSummary') : t('btnNextRound', { round: g.roundNumber + 1 })) +
         '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
@@ -1644,7 +2116,7 @@
 
       document.getElementById('btn-next-round').addEventListener('click', function () {
         sound.cardFlip();
-        const next = engine.advanceToNextRound(g);
+        const next = engine.advanceToNextRound(g, lang);
         if (next.screen === 'sydney-pick-guides' && next.roundNumber > 1) {
           state.sydneySelection = [];
         }
@@ -1666,10 +2138,10 @@
         ? g.score + ' / ' + (g.maxRounds || 4) * 2
         : g.score + ' / ' + g.maxRounds;
       const desc = isDingoStyle
-        ? data.getDingoRating(g.score)
+        ? i18n.getDingoRating(g.score, lang)
         : isChameleonMode
-        ? data.getChameleonRating(g.score)
-        : data.getKoalaRating(g.score).description;
+        ? i18n.getChameleonRating(g.score, lang)
+        : i18n.getKoalaRating(g.score, lang).description;
 
       const historyHtml = g.history
         .map(function (item) {
@@ -1688,9 +2160,9 @@
             '</span>' +
             '</div>' +
             (item.chameleonName
-              ? '<div class="font-semibold text-emerald" style="font-size:0.6875rem;margin-top:0.25rem">Хамелеон: ' +
-                esc(item.chameleonName) +
-                (item.chameleonCaught ? ' · пойман' : ' · сбежал') +
+              ? '<div class="font-semibold text-emerald" style="font-size:0.6875rem;margin-top:0.25rem">' +
+                esc(t('chameleonHistoryLabel', { name: item.chameleonName })) +
+                esc(item.chameleonCaught ? t('chameleonCaughtTag') : t('chameleonEscapedTag')) +
                 '</div>'
               : '') +
             '<div class="text-pond-dark font-semibold truncate" style="font-size:0.75rem;margin-top:0.25rem">' +
@@ -1733,10 +2205,14 @@
         '</section>' +
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-2xl">' +
-        '<button type="button" id="btn-over-home" class="btn btn-outline">Главная</button>' +
+        '<button type="button" id="btn-over-home" class="btn btn-outline">' +
+        esc(t('btnHome')) +
+        '</button>' +
         '<button type="button" id="btn-over-again" class="btn btn-flex btn-ochre">' +
         icon('rotateCcw', 'ico-4') +
-        '<span>Ещё раз</span>' +
+        '<span>' +
+        esc(t('btnPlayAgain')) +
+        '</span>' +
         '</button>' +
         '</div>' +
         '</div>' +
@@ -1765,6 +2241,7 @@
       return;
     }
 
+    const lang = getLang();
     const roles = engine.computeRolesForStandard(p.playerNames.length, p.seekerTokenIndex);
     const seekerNames = roles.seekerIndices.map(function (i) {
       return p.playerNames[i];
@@ -1775,10 +2252,11 @@
 
     // 1. Paper board
     if (p.screen === 'paper-board') {
+      const changedHint = p.changedSlotHint || null;
       const boardHtml = p.board
         .map(function (word, idx) {
           const slotNum = idx + 1;
-          const isUpd = state.paperChangedSlotHint === slotNum;
+          const isUpd = changedHint === slotNum;
           return (
             '<button type="button" data-paper-swap="' +
             idx +
@@ -1801,13 +2279,24 @@
         })
         .join('');
 
+      const boardHintText =
+        p.roundNumber === 1
+          ? t('paperHintRound1')
+          : changedHint
+          ? t('paperHintNextRound', { slot: changedHint })
+          : t('paperHintNextRoundGeneric');
+
       viewEl.innerHTML =
         '<main class="page page-4xl px-safe page-pad stack-3 anim-screen">' +
         '<div class="roles-strip">' +
-        '<div class="min-w-0 truncate"><span class="text-ochre-dark font-bold">Искатели: </span><span class="font-semibold">' +
+        '<div class="min-w-0 truncate"><span class="text-ochre-dark font-bold">' +
+        esc(t('seekersLabel')) +
+        '</span><span class="font-semibold">' +
         esc(seekerNames.join(', ')) +
         '</span></div>' +
-        '<div class="min-w-0 truncate"><span class="text-pond-dark font-bold">1-й Вед.: </span><span class="font-semibold">' +
+        '<div class="min-w-0 truncate"><span class="text-pond-dark font-bold">' +
+        esc(t('firstGuideLabel')) +
+        '</span><span class="font-semibold">' +
         esc(guideNames[0]) +
         '</span></div>' +
         '</div>' +
@@ -1817,16 +2306,14 @@
         '<div style="display:flex;flex-direction:column;align-items:center;gap:0.25rem;text-align:center">' +
         ui.pondStrip('pond-strip') +
         '<span style="font-size:0.6875rem;color:var(--slate-400)">' +
-        (p.roundNumber === 1
-          ? 'Перепишите 8 слов на лист · нажмите для замены'
-          : 'Обновите слово #' + (state.paperChangedSlotHint || '') + ' на листе') +
+        esc(boardHintText) +
         '</span>' +
         '</div>' +
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-4xl">' +
         '<button type="button" id="btn-paper-next" class="btn btn-full btn-pond">' +
         '<span>' +
-        (p.roundNumber === 1 ? 'Раздать прилагательные' : 'К числу 1–8') +
+        esc(p.roundNumber === 1 ? t('paperBtnDealAdj') : t('paperBtnToNumber')) +
         '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
@@ -1866,16 +2353,17 @@
     if (p.screen === 'paper-hands') {
       const activeHand = p.hands[p.activeHandIndex];
       const isLastPlayer = p.activeHandIndex >= p.hands.length - 1;
+      const holdLabel = t('holdIAm', { name: activeHand.playerName });
 
       const bodyHtml = !state.paperRevealHand
         ? '<div class="panel panel-border-2 panel-pond stack-4">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem">' +
           '<div class="stack-2">' +
-          '<div class="font-display font-bold" style="font-size:1.125rem">Личные ' +
-          p.handSize +
-          ' слов</div>' +
-          '<p class="text-muted" style="font-size:0.75rem">Передайте телефон игроку ' +
-          esc(activeHand.playerName) +
+          '<div class="font-display font-bold" style="font-size:1.125rem">' +
+          esc(t('paperPersonalWords', { count: p.handSize })) +
+          '</div>' +
+          '<p class="text-muted" style="font-size:0.75rem">' +
+          esc(t('passPhoneTo', { name: activeHand.playerName })) +
           '</p>' +
           '</div>' +
           ui.platypusMascot('detective', 'mascot-20 shrink-0') +
@@ -1884,8 +2372,8 @@
           '<span class="hold-btn-fill"></span>' +
           '<span class="hold-btn-content">' +
           icon('fingerprint', 'ico-5') +
-          '<span class="hold-btn-label">Удерживайте: я ' +
-          esc(activeHand.playerName) +
+          '<span class="hold-btn-label">' +
+          esc(holdLabel) +
           '</span>' +
           '</span>' +
           '</button>' +
@@ -1909,7 +2397,9 @@
           '</div>' +
           '<button type="button" id="btn-paper-hide-hand" class="btn btn-full btn-sm" style="color:var(--slate-500)">' +
           icon('eyeOff', 'ico-4') +
-          '<span>Скрыть список</span>' +
+          '<span>' +
+          esc(t('paperHideList')) +
+          '</span>' +
           '</button>' +
           '</div>';
 
@@ -1930,9 +2420,11 @@
         '<div class="bottom-bar-inner page-2xl">' +
         '<button type="button" id="btn-paper-next-player" class="btn btn-full btn-ink">' +
         '<span>' +
-        (isLastPlayer
-          ? 'К тайному числу'
-          : 'Далее: ' + esc(p.hands[p.activeHandIndex + 1].playerName)) +
+        esc(
+          isLastPlayer
+            ? t('paperBtnToSecret')
+            : t('paperBtnNextPlayer', { name: p.hands[p.activeHandIndex + 1].playerName })
+        ) +
         '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
@@ -1942,8 +2434,8 @@
 
       if (!state.paperRevealHand) {
         bindHoldConfirm(document.getElementById('btn-paper-hold-hand'), {
-          label: 'Удерживайте: я ' + activeHand.playerName,
-          holdingLabel: 'Открываем список...',
+          label: holdLabel,
+          holdingLabel: t('holdingOpenList'),
           onComplete: function () {
             state.paperRevealHand = true;
             renderPaper();
@@ -1986,15 +2478,20 @@
       viewEl.innerHTML =
         '<main class="page page-xl px-safe page-pad-lg stack-4 anim-screen">' +
         '<div style="text-align:center;font-size:0.75rem;color:var(--slate-500)">' +
-        'Искатели не смотрят: <strong style="color:var(--slate-700)">' +
+        esc(t('paperSeekersDontLook')) +
+        '<strong style="color:var(--slate-700)">' +
         esc(seekerNames.join(', ')) +
         '</strong></div>' +
         '<button type="button" id="paper-secret-card" class="secret-card-wide">' +
         '<div id="paper-secret-left" style="text-align:left;z-index:2;min-width:0">' +
-        '<div class="font-display font-bold" style="font-size:1.25rem">Тайное число 1–8</div>' +
+        '<div class="font-display font-bold" style="font-size:1.25rem">' +
+        esc(t('paperSecretTitle')) +
+        '</div>' +
         '<div class="text-ochre-dark font-semibold" style="display:inline-flex;align-items:center;gap:0.375rem;font-size:0.75rem;margin-top:0.25rem">' +
         icon('eye', 'ico-4') +
-        '<span>Удерживайте для показа Ведущим</span>' +
+        '<span>' +
+        esc(t('paperSecretHold')) +
+        '</span>' +
         '</div>' +
         '</div>' +
         '<div id="paper-secret-right" class="shrink-0">' +
@@ -2003,25 +2500,33 @@
         '</button>' +
         '<section class="panel stack-3" style="padding:1rem">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem">' +
-        '<span class="font-display font-bold" style="font-size:1rem">Добор прилагательного</span>' +
+        '<span class="font-display font-bold" style="font-size:1rem">' +
+        esc(t('paperDrawAdjTitle')) +
+        '</span>' +
         '<button type="button" id="btn-paper-draw" class="btn btn-sm btn-pond">' +
         icon('plus', 'ico-4') +
-        '<span>+1 карта</span>' +
+        '<span>' +
+        esc(t('paperDrawPlus1')) +
+        '</span>' +
         '</button>' +
         '</div>' +
         (state.paperDrawnExtraWord
           ? '<div class="anim-card-pop" style="border-radius:1rem;background:var(--pond-soft);border:1px solid rgba(0,153,216,0.35);padding:0.75rem 1rem;display:flex;align-items:center;justify-content:space-between">' +
             '<span class="font-display font-bold text-pond-dark" style="font-size:1.125rem">' +
-            esc(state.paperDrawnExtraWord) +
+            esc(i18n.translateAdj(state.paperDrawnExtraWord, lang)) +
             '</span>' +
-            '<button type="button" id="btn-paper-hide-extra" class="text-muted font-semibold" style="font-size:0.75rem;padding:0.25rem 0.5rem">Скрыть</button>' +
+            '<button type="button" id="btn-paper-hide-extra" class="text-muted font-semibold" style="font-size:0.75rem;padding:0.25rem 0.5rem">' +
+            esc(t('paperHide')) +
+            '</button>' +
             '</div>'
           : '') +
         '</section>' +
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-xl">' +
         '<button type="button" id="btn-paper-end" class="btn btn-full btn-ink">' +
-        '<span>Итог раунда</span>' +
+        '<span>' +
+        esc(t('paperRoundEndBtn')) +
+        '</span>' +
         icon('arrowRight', 'ico-5') +
         '</button>' +
         '</div>' +
@@ -2046,10 +2551,14 @@
           rightEl.innerHTML = ui.peekingPlatypus('peeking-abs');
         } else {
           leftEl.innerHTML =
-            '<div class="font-display font-bold" style="font-size:1.25rem">Тайное число 1–8</div>' +
+            '<div class="font-display font-bold" style="font-size:1.25rem">' +
+            esc(t('paperSecretTitle')) +
+            '</div>' +
             '<div class="text-ochre-dark font-semibold" style="display:inline-flex;align-items:center;gap:0.375rem;font-size:0.75rem;margin-top:0.25rem">' +
             icon('eye', 'ico-4') +
-            '<span>Удерживайте для показа Ведущим</span>' +
+            '<span>' +
+            esc(t('paperSecretHold')) +
+            '</span>' +
             '</div>';
           rightEl.innerHTML = ui.platypusMascot('cape', 'mascot-20');
         }
@@ -2058,7 +2567,7 @@
       document.getElementById('btn-paper-draw').addEventListener('click', function () {
         sound.cardFlip();
         let deck = p.adjectiveDeck.slice();
-        if (deck.length === 0) deck = engine.shuffleArray(data.DEFAULT_ADJECTIVES);
+        if (deck.length === 0) deck = engine.shuffleArray(i18n.getAdjectives(lang));
         const word = deck.pop();
         state.paperDrawnExtraWord = word;
         persistPaper(Object.assign({}, p, { adjectiveDeck: deck }));
@@ -2119,12 +2628,13 @@
         let replacement = reserve.shift() || nounBox.shift();
         if (!replacement) {
           const onBoard = new Set(p.board);
+          const baseNouns = i18n.getNouns(lang);
           const fresh = engine.shuffleArray(
-            data.DEFAULT_NOUNS.filter(function (w) {
+            baseNouns.filter(function (w) {
               return !onBoard.has(w);
             })
           );
-          replacement = fresh.shift() || 'Утконос';
+          replacement = fresh.shift() || baseNouns[0];
           nounBox = fresh;
         }
 
@@ -2138,7 +2648,6 @@
           roles.guideIndices[0]
         );
 
-        state.paperChangedSlotHint = slotNum;
         persistPaper(
           Object.assign({}, p, {
             roundNumber: p.roundNumber + 1,
@@ -2148,6 +2657,7 @@
             nounBox: nounBox,
             seekerTokenIndex: nextToken,
             secretSlot: engine.drawRandomSlotNumber(),
+            changedSlotHint: slotNum,
             history: nextHistory,
             screen: 'paper-board',
           })
@@ -2160,7 +2670,9 @@
         '<main class="page page-xl px-safe page-pad-lg stack-4 anim-screen">' +
         '<div class="panel panel-border-2 panel-ochre" style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem">' +
         '<div class="min-w-0 stack-2">' +
-        '<div class="text-muted font-semibold" style="font-size:0.75rem">Итог раунда</div>' +
+        '<div class="text-muted font-semibold" style="font-size:0.75rem">' +
+        esc(t('paperRoundEndLabel')) +
+        '</div>' +
         '<div class="font-display font-bold text-ochre-dark truncate" style="font-size:1.5rem">#' +
         slotNum +
         ' ' +
@@ -2172,11 +2684,15 @@
         '<div class="paper-outcome-grid">' +
         '<button type="button" id="btn-paper-win" class="outcome-btn outcome-win">' +
         icon('check', 'ico-7') +
-        '<span>Угадали (+1)</span>' +
+        '<span>' +
+        esc(t('paperOutcomeWin')) +
+        '</span>' +
         '</button>' +
         '<button type="button" id="btn-paper-lose" class="outcome-btn outcome-lose">' +
         icon('xCircle', 'ico-7') +
-        '<span>Проиграли (0)</span>' +
+        '<span>' +
+        esc(t('paperOutcomeLose')) +
+        '</span>' +
         '</button>' +
         '</div>' +
         '</main>';
@@ -2195,8 +2711,8 @@
       const scoreText = p.variant === 'dingo' ? String(p.score) : p.score + ' / ' + p.maxRounds;
       const desc =
         p.variant === 'dingo'
-          ? data.getDingoRating(p.score)
-          : data.getKoalaRating(p.score).description;
+          ? i18n.getDingoRating(p.score, lang)
+          : i18n.getKoalaRating(p.score, lang).description;
 
       viewEl.innerHTML =
         '<main class="page page-2xl px-safe page-pad-lg stack-35 anim-screen" style="position:relative">' +
@@ -2239,10 +2755,14 @@
         '</section>' +
         '<div class="bottom-bar px-safe pb-safe">' +
         '<div class="bottom-bar-inner page-2xl">' +
-        '<button type="button" id="btn-psum-home" class="btn btn-outline">Главная</button>' +
+        '<button type="button" id="btn-psum-home" class="btn btn-outline">' +
+        esc(t('btnHome')) +
+        '</button>' +
         '<button type="button" id="btn-psum-again" class="btn btn-flex btn-pond">' +
         icon('rotateCcw', 'ico-4') +
-        '<span>Ещё раз</span>' +
+        '<span>' +
+        esc(t('btnPlayAgain')) +
+        '</span>' +
         '</button>' +
         '</div>' +
         '</div>' +
@@ -2261,28 +2781,82 @@
     }
   }
 
+  /* ==================== CUSTOM WORDS BULK PARSER ==================== */
+  function parseCustomWordInput(rawText) {
+    if (!rawText) return [];
+    const trimmed = String(rawText).trim();
+    if (!trimmed) return [];
+
+    // Also accept JSON array if someone imports a JSON list
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter(function (x) {
+              return typeof x === 'string';
+            })
+            .map(function (x) {
+              return x.trim().slice(0, 40);
+            })
+            .filter(Boolean);
+        }
+      } catch (_) {}
+    }
+
+    return trimmed
+      .split(/[\n,;]+/)
+      .map(function (w) {
+        return w.trim().replace(/^[-•*\d.)\s]+/, '').trim().slice(0, 40);
+      })
+      .filter(Boolean);
+  }
+
+  function mergeCustomWords(candidates) {
+    const existingLower = new Set(
+      state.customNouns.map(function (w) {
+        return w.toLowerCase();
+      })
+    );
+    const added = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const w = candidates[i];
+      const key = w.toLowerCase();
+      if (w && !existingLower.has(key)) {
+        existingLower.add(key);
+        added.push(w);
+      }
+    }
+    if (added.length > 0) {
+      state.customNouns = added.concat(state.customNouns);
+      storage.saveCustomNouns(state.customNouns);
+    }
+    return added.length;
+  }
+
   /* ==================== MODULES SCREEN ==================== */
   function renderModules() {
+    const lang = getLang();
     const tabs = [
-      { id: 'numbers', label: '1–8', ico: 'dices' },
-      { id: 'board', label: 'Поле', ico: 'grid' },
-      { id: 'adjectives', label: 'Карты', ico: 'shuffle' },
-      { id: 'custom', label: 'Свои', ico: 'penLine' },
+      { id: 'numbers', label: t('modTabNumbers'), ico: 'dices' },
+      { id: 'board', label: t('modTabBoard'), ico: 'grid' },
+      { id: 'adjectives', label: t('modTabCards'), ico: 'shuffle' },
+      { id: 'custom', label: t('modTabCustom'), ico: 'penLine' },
     ];
 
     const tabsHtml =
       '<div class="seg-4">' +
       tabs
-        .map(function (t) {
+        .map(function (tItem) {
           return (
             '<button type="button" data-mod-tab="' +
-            t.id +
+            tItem.id +
             '" class="seg-tab ' +
-            (state.activeModule === t.id ? 'active' : '') +
+            (state.activeModule === tItem.id ? 'active' : '') +
             '">' +
-            icon(t.ico, 'ico-35') +
+            icon(tItem.ico, 'ico-35') +
             '<span class="truncate">' +
-            t.label +
+            esc(tItem.label) +
             '</span>' +
             '</button>'
           );
@@ -2295,29 +2869,39 @@
       contentHtml =
         '<section class="panel secret-center stack-4">' +
         '<button type="button" id="mod-num-card" class="secret-card soft-bg" style="max-width:260px;height:290px">' +
-        '<span style="font-size:0.75rem;font-weight:600;opacity:0.8">Карта 1–8</span>' +
+        '<span style="font-size:0.75rem;font-weight:600;opacity:0.8">' +
+        esc(t('card1to8')) +
+        '</span>' +
         '<div id="mod-num-mid">' +
         ui.platypusMascot('cape', 'mascot-28') +
         '</div>' +
         '<span id="mod-num-bot" style="display:inline-flex;align-items:center;gap:0.375rem;font-size:0.75rem;font-weight:600;z-index:2">' +
         icon('eye', 'ico-4') +
-        '<span>Удерживайте карту</span>' +
+        '<span>' +
+        esc(t('modHoldCard')) +
+        '</span>' +
         '</span>' +
         '<div id="mod-num-peek"></div>' +
         '</button>' +
         '<button type="button" id="btn-mod-reshuffle" class="btn btn-ink" style="min-height:48px;padding:0 1.5rem;font-size:0.875rem">' +
         icon('refreshCw', 'ico-4') +
-        '<span>Новое число</span>' +
+        '<span>' +
+        esc(t('modNewNumber')) +
+        '</span>' +
         '</button>' +
         '</section>';
     } else if (state.activeModule === 'board') {
       contentHtml =
         '<section class="stack-3">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">' +
-        '<span class="text-muted" style="font-size:0.75rem">Нажмите на слово для замены</span>' +
+        '<span class="text-muted" style="font-size:0.75rem">' +
+        esc(t('modTapToSwap')) +
+        '</span>' +
         '<button type="button" id="btn-mod-regen" class="btn btn-sm btn-ochre">' +
         icon('refreshCw', 'ico-4') +
-        '<span>Новые 8</span>' +
+        '<span>' +
+        esc(t('modNew8')) +
+        '</span>' +
         '</button>' +
         '</div>' +
         '<div class="board-grid">' +
@@ -2363,7 +2947,9 @@
             '</div>'
           : '<div style="border-radius:1rem;border:1px dashed var(--slate-200);padding:1.5rem;display:flex;flex-direction:column;align-items:center;gap:0.5rem;font-size:0.75rem;color:var(--slate-400)">' +
             ui.platypusMascot('default', 'mascot-16') +
-            '<span>Выберите количество карт</span>' +
+            '<span>' +
+            esc(t('modSelectCount')) +
+            '</span>' +
             '</div>';
 
       contentHtml =
@@ -2384,42 +2970,105 @@
         dealtHtml +
         '</section>';
     } else if (state.activeModule === 'custom') {
-      const listHtml =
-        state.customNouns.length === 0
-          ? '<div style="padding:1.25rem 0;display:flex;flex-direction:column;align-items:center;gap:0.5rem;font-size:0.75rem;color:var(--slate-400);text-align:center">' +
-            ui.platypusMascot('happy', 'mascot-16') +
-            '<span>Свои слова автоматически замешиваются в колоду</span>' +
-            '</div>'
-          : '<div class="home-grid" style="gap:0.5rem">' +
-            state.customNouns
-              .map(function (word, idx) {
-                return (
-                  '<div class="custom-word-chip">' +
-                  '<span class="font-semibold truncate" style="font-size:0.875rem">' +
-                  esc(word) +
-                  '</span>' +
-                  '<button type="button" data-del-noun="' +
-                  idx +
-                  '" class="trash-btn" aria-label="Удалить ' +
-                  esc(word) +
-                  '">' +
-                  icon('trash', 'ico-35') +
-                  '</button>' +
-                  '</div>'
-                );
-              })
-              .join('') +
-            '</div>';
+      const hasCustom = state.customNouns.length > 0;
+      const toolbarHtml = state.confirmClearCustom
+        ? '<div class="custom-toolbar" style="justify-content:space-between">' +
+          '<span class="font-semibold text-red" style="font-size:0.75rem">' +
+          esc(t('modClearConfirm', { count: state.customNouns.length })) +
+          '</span>' +
+          '<div style="display:flex;gap:0.375rem">' +
+          '<button type="button" id="btn-custom-clear-cancel" class="btn-xs btn-outline">' +
+          esc(t('discardCancel')) +
+          '</button>' +
+          '<button type="button" id="btn-custom-clear-go" class="btn-danger-sm" style="min-height:36px">' +
+          esc(t('modClearAll')) +
+          '</button>' +
+          '</div>' +
+          '</div>'
+        : '<div class="custom-toolbar">' +
+          '<button type="button" id="btn-custom-copy" class="btn-xs btn-outline"' +
+          (!hasCustom ? ' disabled' : '') +
+          '>' +
+          icon('copy', 'ico-35') +
+          '<span>' +
+          esc(t('modExportCopy')) +
+          '</span>' +
+          '</button>' +
+          '<button type="button" id="btn-custom-download" class="btn-xs btn-outline"' +
+          (!hasCustom ? ' disabled' : '') +
+          '>' +
+          icon('download', 'ico-35') +
+          '<span>' +
+          esc(t('modExportDownload')) +
+          '</span>' +
+          '</button>' +
+          '<button type="button" id="btn-custom-import" class="btn-xs btn-outline">' +
+          icon('upload', 'ico-35') +
+          '<span>' +
+          esc(t('modImportFile')) +
+          '</span>' +
+          '</button>' +
+          '<input type="file" id="input-custom-file" accept=".txt,.csv,.json,text/plain" style="display:none" />' +
+          (hasCustom
+            ? '<button type="button" id="btn-custom-clear-ask" class="btn-xs btn-outline" style="margin-left:auto;color:var(--red-600)">' +
+              icon('trash', 'ico-35') +
+              '<span>' +
+              esc(t('modClearAll')) +
+              '</span>' +
+              '</button>'
+            : '') +
+          '</div>';
+
+      const listHtml = !hasCustom
+        ? '<div style="padding:1rem 0;display:flex;flex-direction:column;align-items:center;gap:0.5rem;font-size:0.75rem;color:var(--slate-400);text-align:center">' +
+          ui.platypusMascot('happy', 'mascot-16') +
+          '<span>' +
+          esc(t('modCustomEmpty')) +
+          '</span>' +
+          '</div>'
+        : '<div class="home-grid" style="gap:0.5rem">' +
+          state.customNouns
+            .map(function (word, idx) {
+              return (
+                '<div class="custom-word-chip">' +
+                '<span class="font-semibold truncate" style="font-size:0.875rem">' +
+                esc(word) +
+                '</span>' +
+                '<button type="button" data-del-noun="' +
+                idx +
+                '" class="trash-btn" aria-label="' +
+                esc(t('ariaDeleteWord', { word: word })) +
+                '">' +
+                icon('trash', 'ico-35') +
+                '</button>' +
+                '</div>'
+              );
+            })
+            .join('') +
+          '</div>';
 
       contentHtml =
-        '<section class="panel stack-35" style="padding:1rem">' +
-        '<form id="form-custom-noun" class="input-row">' +
-        '<input type="text" id="input-custom-noun" class="text-input" placeholder="Новое слово..." maxlength="40" />' +
-        '<button type="submit" id="btn-add-noun" class="btn btn-sm btn-ochre" disabled>' +
+        '<section class="panel stack-3" style="padding:1rem">' +
+        '<form id="form-custom-noun" class="stack-2">' +
+        '<textarea id="input-custom-noun" class="text-area" rows="2" placeholder="' +
+        esc(t('modCustomPlaceholder')) +
+        '"></textarea>' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">' +
+        '<span class="text-muted" style="font-size:0.6875rem;line-height:1.3">' +
+        esc(t('modBulkHint')) +
+        '</span>' +
+        '<button type="submit" id="btn-add-noun" class="btn btn-sm btn-ochre shrink-0" disabled>' +
         icon('plus', 'ico-4') +
-        '<span>Добавить</span>' +
+        '<span>' +
+        esc(t('modAddBtn')) +
+        '</span>' +
         '</button>' +
+        '</div>' +
         '</form>' +
+        (state.customFeedback
+          ? '<div class="custom-feedback">' + esc(state.customFeedback) + '</div>'
+          : '') +
+        toolbarHtml +
         listHtml +
         '</section>';
     }
@@ -2434,6 +3083,8 @@
       btn.addEventListener('click', function () {
         sound.tap();
         state.activeModule = btn.getAttribute('data-mod-tab');
+        state.customFeedback = '';
+        state.confirmClearCustom = false;
         renderModules();
       });
     });
@@ -2448,11 +3099,11 @@
         if (isHolding) {
           mid.innerHTML =
             '<span class="secret-huge-num tabular-nums">' + state.modSecretNum + '</span>';
-          bot.innerHTML = icon('eyeOff', 'ico-4') + '<span>Отпустите, чтобы скрыть</span>';
+          bot.innerHTML = icon('eyeOff', 'ico-4') + '<span>' + esc(t('releaseToHide')) + '</span>';
           peek.innerHTML = ui.peekingPlatypus('peeking-abs');
         } else {
           mid.innerHTML = ui.platypusMascot('cape', 'mascot-28');
-          bot.innerHTML = icon('eye', 'ico-4') + '<span>Удерживайте карту</span>';
+          bot.innerHTML = icon('eye', 'ico-4') + '<span>' + esc(t('modHoldCard')) + '</span>';
           peek.innerHTML = '';
         }
       });
@@ -2467,7 +3118,7 @@
     if (state.activeModule === 'board') {
       document.getElementById('btn-mod-regen').addEventListener('click', function () {
         sound.cardFlip();
-        const shuffled = engine.shuffleArray(engine.getAllNouns(state.customNouns));
+        const shuffled = engine.shuffleArray(engine.getAllNouns(state.customNouns, lang));
         state.modBoardWords = shuffled.slice(0, 8);
         state.modNounPool = shuffled.slice(8);
         renderModules();
@@ -2481,7 +3132,7 @@
           if (pool.length === 0) {
             const current = new Set(state.modBoardWords);
             pool = engine.shuffleArray(
-              engine.getAllNouns(state.customNouns).filter(function (w) {
+              engine.getAllNouns(state.customNouns, lang).filter(function (w) {
                 return !current.has(w);
               })
             );
@@ -2502,7 +3153,7 @@
           const cnt = Number(btn.getAttribute('data-deal-cnt'));
           let deck = state.modAdjDeck.slice();
           if (deck.length < cnt) {
-            deck = deck.concat(engine.shuffleArray(data.DEFAULT_ADJECTIVES));
+            deck = deck.concat(engine.shuffleArray(i18n.getAdjectives(lang)));
           }
           state.modDrawnAdjs = deck.slice(0, cnt);
           state.modAdjDeck = deck.slice(cnt);
@@ -2520,23 +3171,136 @@
         addBtn.disabled = !input.value.trim();
       });
 
+      input.addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && input.value.trim()) {
+          e.preventDefault();
+          form.dispatchEvent(new Event('submit', { cancelable: true }));
+        }
+      });
+
       form.addEventListener('submit', function (e) {
         e.preventDefault();
-        const cleaned = input.value.trim();
-        if (!cleaned) return;
-        const exists = state.customNouns.some(function (w) {
-          return w.toLowerCase() === cleaned.toLowerCase();
-        });
-        if (exists) {
-          input.value = '';
-          addBtn.disabled = true;
-          return;
-        }
+        const words = parseCustomWordInput(input.value);
+        if (words.length === 0) return;
+        const addedCount = mergeCustomWords(words);
         sound.tap();
-        state.customNouns = [cleaned].concat(state.customNouns);
-        storage.saveCustomNouns(state.customNouns);
+        state.confirmClearCustom = false;
+        state.customFeedback =
+          addedCount > 0
+            ? t('modAddedFeedback', { count: addedCount })
+            : t('modDuplicateFeedback');
         renderModules();
       });
+
+      const copyBtn = document.getElementById('btn-custom-copy');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', async function () {
+          if (state.customNouns.length === 0) return;
+          sound.tap();
+          const payload = state.customNouns.join('\n');
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(payload);
+              state.customFeedback = t('modCopiedFeedback', { count: state.customNouns.length });
+            } else {
+              throw new Error('no-clipboard');
+            }
+          } catch (_) {
+            // Fallback copy via temporary offscreen textarea
+            try {
+              const ta = document.createElement('textarea');
+              ta.value = payload;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              const ok = document.execCommand('copy');
+              document.body.removeChild(ta);
+              state.customFeedback = ok
+                ? t('modCopiedFeedback', { count: state.customNouns.length })
+                : t('modCopyFailed');
+            } catch (_e) {
+              state.customFeedback = t('modCopyFailed');
+            }
+          }
+          renderModules();
+        });
+      }
+
+      const downloadBtn = document.getElementById('btn-custom-download');
+      if (downloadBtn) {
+        downloadBtn.addEventListener('click', function () {
+          if (state.customNouns.length === 0) return;
+          sound.tap();
+          const blob = new Blob([state.customNouns.join('\n') + '\n'], {
+            type: 'text/plain;charset=utf-8',
+          });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'platypus-custom-words.txt';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(function () {
+            URL.revokeObjectURL(url);
+          }, 1000);
+        });
+      }
+
+      const importBtn = document.getElementById('btn-custom-import');
+      const fileInput = document.getElementById('input-custom-file');
+      if (importBtn && fileInput) {
+        importBtn.addEventListener('click', function () {
+          sound.tap();
+          fileInput.click();
+        });
+        fileInput.addEventListener('change', function () {
+          const file = fileInput.files && fileInput.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = function () {
+            const words = parseCustomWordInput(String(reader.result || ''));
+            const addedCount = mergeCustomWords(words);
+            sound.tap();
+            state.confirmClearCustom = false;
+            state.customFeedback =
+              addedCount > 0
+                ? t('modImportedFeedback', { count: addedCount })
+                : t('modImportNone');
+            renderModules();
+          };
+          reader.readAsText(file);
+        });
+      }
+
+      const clearAskBtn = document.getElementById('btn-custom-clear-ask');
+      if (clearAskBtn) {
+        clearAskBtn.addEventListener('click', function () {
+          sound.tap();
+          state.confirmClearCustom = true;
+          renderModules();
+        });
+      }
+      const clearCancelBtn = document.getElementById('btn-custom-clear-cancel');
+      if (clearCancelBtn) {
+        clearCancelBtn.addEventListener('click', function () {
+          sound.tap();
+          state.confirmClearCustom = false;
+          renderModules();
+        });
+      }
+      const clearGoBtn = document.getElementById('btn-custom-clear-go');
+      if (clearGoBtn) {
+        clearGoBtn.addEventListener('click', function () {
+          sound.tap();
+          state.customNouns = [];
+          storage.saveCustomNouns([]);
+          state.confirmClearCustom = false;
+          state.customFeedback = '';
+          renderModules();
+        });
+      }
 
       viewEl.querySelectorAll('[data-del-noun]').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -2544,6 +3308,7 @@
           const idx = Number(btn.getAttribute('data-del-noun'));
           state.customNouns.splice(idx, 1);
           storage.saveCustomNouns(state.customNouns);
+          state.customFeedback = '';
           renderModules();
         });
       });
@@ -2557,85 +3322,189 @@
       return;
     }
 
+    const lang = getLang();
+
     if (state.settingsOpen) {
       const s = state.settings;
+
+      // Offline cache status block
+      let offlineStatusHtml = '';
+      if (!state.offlineCache) {
+        offlineStatusHtml =
+          '<div class="offline-status-row">' +
+          icon('refreshCw', 'ico-4 anim-spin') +
+          '<span>' +
+          esc(t('offlineStatusChecking')) +
+          '</span>' +
+          '</div>';
+      } else if (!state.offlineCache.supported) {
+        offlineStatusHtml =
+          '<div class="offline-status-row warn">' +
+          icon('shieldAlert', 'ico-4') +
+          '<span>' +
+          esc(t('offlineStatusUnavailable')) +
+          '</span>' +
+          '</div>';
+      } else if (state.offlineCache.ready) {
+        offlineStatusHtml =
+          '<div class="offline-status-row ready">' +
+          icon('checkCircle', 'ico-4') +
+          '<span>' +
+          esc(
+            t('offlineStatusReady', {
+              cached: state.offlineCache.cached,
+              total: state.offlineCache.total,
+            })
+          ) +
+          '</span>' +
+          '</div>';
+      } else {
+        offlineStatusHtml =
+          '<div class="offline-status-row warn">' +
+          icon('refreshCw', 'ico-4') +
+          '<span>' +
+          esc(
+            t('offlineStatusPartial', {
+              cached: state.offlineCache.cached,
+              total: state.offlineCache.total,
+            })
+          ) +
+          '</span>' +
+          '</div>';
+      }
+
       let pwaBlockHtml = '';
       if (pwa.isInstalled) {
         pwaBlockHtml =
           '<div class="text-emerald font-semibold" style="display:flex;align-items:center;gap:0.5rem;font-size:0.75rem">' +
           icon('check', 'ico-4') +
-          '<span>Установлено на устройство и работает без интернета</span>' +
+          '<span>' +
+          esc(t('pwaInstalled')) +
+          '</span>' +
           '</div>';
       } else if (pwa.deferredPrompt) {
         pwaBlockHtml =
           '<button type="button" id="btn-pwa-install" class="btn btn-full btn-sm btn-ochre">' +
           icon('download', 'ico-4') +
-          '<span>Установить на устройство</span>' +
+          '<span>' +
+          esc(t('pwaInstallBtn')) +
+          '</span>' +
           '</button>';
       } else if (pwa.isIOS) {
         pwaBlockHtml =
           '<div class="stack-2">' +
           '<button type="button" id="btn-ios-hint" class="btn btn-full btn-sm" style="background:var(--ochre-soft);color:var(--ochre-dark)">' +
           icon('share', 'ico-4') +
-          '<span>Как установить на iPhone / iPad</span>' +
+          '<span>' +
+          esc(t('pwaIosBtn')) +
+          '</span>' +
           '</button>' +
           (state.showIOSHint
             ? '<ol style="font-size:0.75rem;color:var(--slate-600);padding-left:1.25rem;margin:0.25rem 0 0">' +
-              '<li>Откройте сайт в Safari и нажмите кнопку «Поделиться».</li>' +
-              '<li>Выберите «На экран «Домой»» и нажмите «Добавить».</li>' +
+              '<li>' +
+              esc(t('pwaIosStep1')) +
+              '</li>' +
+              '<li>' +
+              esc(t('pwaIosStep2')) +
+              '</li>' +
               '</ol>'
             : '') +
           '</div>';
       } else {
         pwaBlockHtml =
-          '<p class="text-muted" style="font-size:0.75rem">Работает локально и без интернета. Для установки откройте меню браузера и выберите «Установить приложение» или «На экран «Домой»».</p>';
+          '<p class="text-muted" style="font-size:0.75rem">' +
+          esc(t('pwaFallbackHint')) +
+          '</p>';
       }
 
       const reinstallHtml = !state.confirmReinstall
         ? '<button type="button" id="btn-reinstall-ask" class="btn btn-full btn-sm btn-outline">' +
           icon('refreshCw', 'ico-4') +
-          '<span>Переустановить приложение</span>' +
+          '<span>' +
+          esc(t('reinstallBtn')) +
+          '</span>' +
           '</button>'
         : '<div style="display:flex;align-items:center;gap:0.5rem">' +
           '<button type="button" id="btn-reinstall-cancel" class="btn btn-sm btn-outline"' +
           (state.reinstalling ? ' disabled' : '') +
-          '>Отмена</button>' +
+          '>' +
+          esc(t('reinstallCancel')) +
+          '</button>' +
           '<button type="button" id="btn-reinstall-go" class="btn btn-sm btn-flex btn-ink"' +
           (state.reinstalling ? ' disabled' : '') +
           '>' +
           icon('refreshCw', 'ico-4 ' + (state.reinstalling ? 'anim-spin' : '')) +
           '<span>' +
-          (state.reinstalling ? 'Обновляем...' : 'Подтвердить') +
+          esc(state.reinstalling ? t('reinstallUpdating') : t('reinstallConfirm')) +
           '</span>' +
           '</button>' +
           '</div>';
 
+      const themeOpts = [
+        { id: 'auto', label: t('themeAuto'), ico: 'monitor' },
+        { id: 'light', label: t('themeLight'), ico: 'sun' },
+        { id: 'dark', label: t('themeDark'), ico: 'moon' },
+      ];
+
       modalRootEl.innerHTML =
-        '<div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Настройки">' +
+        '<div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="' +
+        esc(t('settingsTitle')) +
+        '">' +
         '<div id="modal-sheet" class="modal-sheet">' +
         '<div class="modal-header">' +
-        '<h2 class="font-display" style="font-size:1.125rem;font-weight:700">Настройки</h2>' +
-        '<button type="button" id="btn-modal-close" class="icon-btn icon-btn-right" aria-label="Закрыть">' +
+        '<h2 class="font-display" style="font-size:1.125rem;font-weight:700">' +
+        esc(t('settingsTitle')) +
+        '</h2>' +
+        '<button type="button" id="btn-modal-close" class="icon-btn icon-btn-right" aria-label="' +
+        esc(t('ariaClose')) +
+        '">' +
         icon('x', 'ico-5') +
         '</button>' +
         '</div>' +
-        '<div class="modal-body stack-5">' +
+        '<div class="modal-body stack-4">' +
         '<button type="button" id="btn-open-rules" style="width:100%;min-height:56px;padding:0 1rem;border-radius:1rem;background:var(--pond-soft);color:var(--ink);display:flex;align-items:center;justify-content:space-between;gap:0.75rem">' +
         '<span class="font-semibold" style="display:flex;align-items:center;gap:0.75rem;font-size:0.875rem">' +
         '<span class="text-pond-dark" style="display:inline-flex">' +
         icon('bookOpen', 'ico-5') +
         '</span>' +
-        '<span>Правила игры</span>' +
+        '<span>' +
+        esc(t('btnRules')) +
+        '</span>' +
         '</span>' +
         '<span class="text-pond-dark" style="display:inline-flex">' +
         icon('chevronRight', 'ico-4') +
         '</span>' +
         '</button>' +
+        '<div class="panel stack-25" style="padding:0.875rem 1rem;border-radius:1rem">' +
+        '<div class="font-semibold" style="font-size:0.8125rem;color:var(--slate-600)">' +
+        esc(t('settingThemeTitle')) +
+        '</div>' +
+        '<div class="theme-seg">' +
+        themeOpts
+          .map(function (opt) {
+            return (
+              '<button type="button" data-theme-opt="' +
+              opt.id +
+              '" class="theme-seg-btn ' +
+              (s.theme === opt.id ? 'active' : '') +
+              '">' +
+              icon(opt.ico, 'ico-35') +
+              '<span>' +
+              esc(opt.label) +
+              '</span>' +
+              '</button>'
+            );
+          })
+          .join('') +
+        '</div>' +
+        '</div>' +
         '<div class="list-card">' +
         '<div class="list-row">' +
         '<div style="display:flex;align-items:center;gap:0.75rem">' +
         icon('volume2', 'ico-5') +
-        '<span class="font-semibold">Звук</span>' +
+        '<span class="font-semibold">' +
+        esc(t('settingSound')) +
+        '</span>' +
         '</div>' +
         '<button type="button" role="switch" aria-checked="' +
         s.soundEnabled +
@@ -2646,7 +3515,9 @@
         '<div class="list-row">' +
         '<div style="display:flex;align-items:center;gap:0.75rem">' +
         icon('vibrate', 'ico-5') +
-        '<span class="font-semibold">Тактильная отдача</span>' +
+        '<span class="font-semibold">' +
+        esc(t('settingHaptics')) +
+        '</span>' +
         '</div>' +
         '<button type="button" role="switch" aria-checked="' +
         s.hapticsEnabled +
@@ -2658,9 +3529,13 @@
         '<div style="display:flex;align-items:center;gap:0.75rem;min-width:0">' +
         icon('sun', 'ico-5') +
         '<div class="min-w-0">' +
-        '<div class="font-semibold">Не выключать экран</div>' +
+        '<div class="font-semibold">' +
+        esc(t('settingKeepAwake')) +
+        '</div>' +
         (!wakeLock.supported
-          ? '<div style="font-size:0.6875rem;color:var(--slate-400)">Не поддерживается этим браузером</div>'
+          ? '<div style="font-size:0.6875rem;color:var(--slate-400)">' +
+            esc(t('settingWakeLockUnsupported')) +
+            '</div>'
           : '') +
         '</div>' +
         '</div>' +
@@ -2672,21 +3547,42 @@
         '</div>' +
         '</div>' +
         '<div class="panel stack-3" style="padding:1rem;border-radius:1rem">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap">' +
         '<div style="display:flex;align-items:center;gap:0.625rem">' +
         '<span style="color:#F28C18;display:inline-flex">' +
         icon('smartphone', 'ico-5') +
         '</span>' +
-        '<div class="font-semibold" style="font-size:0.875rem">Автономное приложение</div>' +
+        '<div class="font-semibold" style="font-size:0.875rem">' +
+        esc(t('settingOfflineApp')) +
         '</div>' +
+        '</div>' +
+        (!state.isOnline
+          ? '<span class="network-pill">' +
+            icon('wifiOff', 'ico-35') +
+            '<span>' +
+            esc(t('networkOfflineBadge')) +
+            '</span></span>'
+          : '') +
+        '</div>' +
+        offlineStatusHtml +
         pwaBlockHtml +
         '</div>' +
         '<div class="panel stack-25" style="padding:1rem;border-radius:1rem">' +
-        '<div style="font-size:0.75rem;color:var(--slate-600)">Обновит файлы и кэш только этой игры. Текущая партия, игроки, свои слова и другие приложения не пострадают.</div>' +
+        '<div style="font-size:0.75rem;color:var(--slate-600)">' +
+        esc(t('reinstallDesc')) +
+        '</div>' +
+        (state.reinstallError
+          ? '<div class="text-red font-semibold" style="font-size:0.75rem">' +
+            esc(state.reinstallError) +
+            '</div>'
+          : '') +
         reinstallHtml +
         '</div>' +
         '</div>' +
         '<div class="modal-footer pb-safe">' +
-        '<button type="button" id="btn-modal-done" class="btn btn-full btn-ink" style="min-height:48px;font-size:0.875rem">Готово</button>' +
+        '<button type="button" id="btn-modal-done" class="btn btn-full btn-ink" style="min-height:48px;font-size:0.875rem">' +
+        esc(t('btnDone')) +
+        '</button>' +
         '</div>' +
         '</div>' +
         '</div>';
@@ -2716,9 +3612,17 @@
         sound.setSoundEnabled(state.settings.soundEnabled);
         sound.setHapticsEnabled(state.settings.hapticsEnabled);
         wakeLock.setEnabled(state.settings.keepAwake);
+        applyTheme(state.settings.theme);
         sound.tap();
         renderModals();
       }
+
+      modalRootEl.querySelectorAll('[data-theme-opt]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const nextTheme = btn.getAttribute('data-theme-opt');
+          updateSettings({ theme: nextTheme });
+        });
+      });
 
       document.getElementById('sw-sound').addEventListener('click', function () {
         updateSettings({ soundEnabled: !state.settings.soundEnabled });
@@ -2747,6 +3651,7 @@
       if (askBtn) {
         askBtn.addEventListener('click', function () {
           state.confirmReinstall = true;
+          state.reinstallError = '';
           renderModals();
         });
       }
@@ -2754,15 +3659,23 @@
       if (cancelBtn) {
         cancelBtn.addEventListener('click', function () {
           state.confirmReinstall = false;
+          state.reinstallError = '';
           renderModals();
         });
       }
       const goBtn = document.getElementById('btn-reinstall-go');
       if (goBtn) {
-        goBtn.addEventListener('click', function () {
+        goBtn.addEventListener('click', async function () {
           state.reinstalling = true;
+          state.reinstallError = '';
           renderModals();
-          storage.reinstallAppPreservingState();
+          const ok = await storage.reinstallAppPreservingState();
+          if (!ok) {
+            state.reinstalling = false;
+            state.confirmReinstall = false;
+            state.reinstallError = t('reinstallOfflineErr');
+            renderModals();
+          }
         });
       }
       return;
@@ -2770,84 +3683,44 @@
 
     // Unified single-page scrollable Rules modal
     if (state.rulesOpen) {
-      const ratingsRows = data.KOALA_RATINGS.map(function (row) {
-        return (
-          '<div class="ratings-row">' +
-          '<span class="font-mono font-bold text-ochre-dark tabular-nums shrink-0" style="width:1rem">' +
-          row.score +
-          '</span>' +
-          '<span>' +
-          esc(row.description) +
-          '</span>' +
-          '</div>'
-        );
-      }).join('');
+      const ratingsRows = i18n
+        .getKoalaRatings(lang)
+        .map(function (row) {
+          return (
+            '<div class="ratings-row">' +
+            '<span class="font-mono font-bold text-ochre-dark tabular-nums shrink-0" style="width:1rem">' +
+            row.score +
+            '</span>' +
+            '<span>' +
+            esc(row.description) +
+            '</span>' +
+            '</div>'
+          );
+        })
+        .join('');
 
       modalRootEl.innerHTML =
-        '<div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Правила игры">' +
+        '<div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="' +
+        esc(t('rulesTitle')) +
+        '">' +
         '<div id="modal-sheet" class="modal-sheet modal-wide">' +
         '<div class="modal-header">' +
-        '<h2 class="font-display" style="font-size:1.125rem;font-weight:700">Правила «Кто же тут?»</h2>' +
-        '<button type="button" id="btn-rules-close" class="icon-btn icon-btn-right" aria-label="Закрыть">' +
+        '<h2 class="font-display" style="font-size:1.125rem;font-weight:700">' +
+        esc(t('rulesTitle')) +
+        '</h2>' +
+        '<button type="button" id="btn-rules-close" class="icon-btn icon-btn-right" aria-label="' +
+        esc(t('ariaClose')) +
+        '">' +
         icon('x', 'ico-5') +
         '</button>' +
         '</div>' +
         '<div class="modal-body">' +
-        '<section class="rules-section">' +
-        '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:0.5rem">' +
-        '<h3 style="margin:0">1. Цель и роли</h3>' +
-        ui.platypusFamily('family-rules') +
-        '</div>' +
-        '<p>На поле лежат <strong>8 существительных</strong>. Ведущие знают тайный номер (1–8) и описывают это слово прилагательными. Искатели исключают лишние слова. Осталось только загаданное слово — команда получает <strong>1 очко</strong>.</p>' +
-        '<ul>' +
-        '<li><strong>3 игрока:</strong> 1 Искатель и 2 Ведущих.</li>' +
-        '<li><strong>4–8 игроков:</strong> 2 Искателя и остальные — Ведущие.</li>' +
-        '<li>На старте по <strong>8 карт</strong> прилагательных (сложнее — 6 или 4).</li>' +
-        '</ul>' +
-        '</section>' +
-        '<section class="rules-section">' +
-        '<h3>2. Ход раунда</h3>' +
-        '<ol>' +
-        '<li><strong>Тайное число:</strong> Ведущие удерживают карту 1–8. Искатели не смотрят.</li>' +
-        '<li><strong>Фаза А (Ведущий):</strong> играет 1 прилагательное со словами «Утконос...» или пасует. <strong>Два паса подряд запрещены.</strong> Если осталось 3 карты — добирает 1 до 4.</li>' +
-        '<li><strong>Фаза Б (Искатели):</strong> исключают 1–2 лишних слова и говорят «Кукабарра!». Ведущие хранят тишину.</li>' +
-        '<li><strong>Проверка:</strong> убрали загаданное — раунд проигран. Осталось одно оно — победа (+1). Иначе ходит следующий Ведущий.</li>' +
-        '</ol>' +
-        '</section>' +
-        '<section class="rules-section">' +
-        '<h3>3. Новый раунд и оценки (Коала)</h3>' +
-        '<p>Загаданное слово заменяется новой картой из запаса, остальные 7 снова открываются. Жетон Искателя переходит первому Ведущему прошлого раунда. Партия длится <strong>4 раунда</strong>.</p>' +
-        '<div class="ratings-table">' +
-        ratingsRows +
-        '</div>' +
-        '</section>' +
-        '<section class="rules-section">' +
-        '<h3>4. Режим Хамелеона (предатель, от 4 игроков)</h3>' +
-        '<p>Один из Ведущих тайно становится <strong>Хамелеоном</strong> — он <strong>не знает</strong> загаданное слово! Остальные Ведущие видят цель на своём ходу. Хамелеон пытается подстроиться под подсказки и не выдать себя (или сбить Искателей).</p>' +
-        '<ul>' +
-        '<li>В конце каждого раунда команда голосует, <strong>кто был Хамелеоном</strong>.</li>' +
-        '<li><strong>+1 очко</strong> за найденное слово и <strong>+1 очко</strong> за разоблачение Хамелеона (до 2 очков за раунд, максимум 8 за 4 раунда).</li>' +
-        '</ul>' +
-        '</section>' +
-        '<section class="rules-section">' +
-        '<h3>5. Режим Динго (на рекорд)</h3>' +
-        '<p>Бесконечный запас слов — игра идёт до первого поражения. Жетон Искателя сдвигается на <strong>1 место</strong> при чётном числе игроков или на <strong>2 места</strong> при нечётном.</p>' +
-        '</section>' +
-        '<section class="rules-section">' +
-        '<h3>6. Режим Сиднея (9+ игроков)</h3>' +
-        '<p>На каждый раунд выбираются <strong>3 Ведущих</strong>, остальные — Искатели. Карты прилагательных получают только Ведущие. В каждом новом раунде выбираются 3 других Ведущих и берут на 1 карту меньше (минимум 3). Сочетается с Динго.</p>' +
-        '</section>' +
-        '<section class="rules-section">' +
-        '<h3>7. Полезно знать</h3>' +
-        '<ul>' +
-        '<li>Незнакомое слово на поле можно заменить нажатием до начала раунда.</li>' +
-        '<li>Свои слова добавляются в разделе «Модули → Свои».</li>' +
-        '<li>Для защиты от подглядывания личные экраны открываются удержанием.</li>' +
-        '</ul>' +
-        '</section>' +
+        i18n.getRulesHtml(lang, ui.platypusFamily('family-rules'), ratingsRows) +
         '</div>' +
         '<div class="modal-footer pb-safe">' +
-        '<button type="button" id="btn-rules-done" class="btn btn-full btn-ink" style="min-height:48px;font-size:0.875rem">Закрыть</button>' +
+        '<button type="button" id="btn-rules-done" class="btn btn-full btn-ink" style="min-height:48px;font-size:0.875rem">' +
+        esc(t('btnClose')) +
+        '</button>' +
         '</div>' +
         '</div>' +
         '</div>';
@@ -2880,5 +3753,6 @@
     viewEl = document.getElementById('view');
     modalRootEl = document.getElementById('modal-root');
     render();
+    refreshOfflineCacheStatus();
   });
 })();
